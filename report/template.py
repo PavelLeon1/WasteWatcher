@@ -37,8 +37,6 @@ def build_template() -> str:
   <div class="container">
     {HTML_BODY.format(version=VERSION)}
   </div>
-  <!-- Chart.js CDN -->
-  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.0/dist/chart.umd.min.js"></script>
   <!-- DATA -->
   <script>
     const FILE_DATA = {FILE_DATA_PLACEHOLDER};

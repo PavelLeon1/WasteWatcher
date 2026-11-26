@@ -84,7 +84,7 @@ class ReportBuilder:
             separators=(",", ":"),
         )
 
-        return files_json, stats_json
+        return files_json.replace("<", r"\u003c"), stats_json.replace("<", r"\u003c")
 
     def _render_template(self, file_json: str, stats_json: str) -> str:
         """
@@ -117,7 +117,8 @@ class ReportBuilder:
         # Создаём родительские директории если нужно
         self.output_path.parent.mkdir(parents=True, exist_ok=True)
         # Записываем файл — исключения пробрасываются выше без обёртки
-        self.output_path.write_text(html, encoding="utf-8")
+        with self.output_path.open("x", encoding="utf-8") as output:
+            output.write(html)
 
 
 def generate_report(

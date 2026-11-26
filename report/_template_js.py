@@ -42,7 +42,7 @@ JS: str = """
     function escapeHtml(text) {
       const div = document.createElement('div');
       div.textContent = text;
-      return div.innerHTML;
+      return div.innerHTML.replace(/"/g, '&quot;');
     }
 
     /* =============================================================================
@@ -251,7 +251,7 @@ JS: str = """
         scanPath.textContent = firstPath.split(/[\\\\/]/).slice(0, 3).join('/') || 'Unknown';
       }
 
-      const reportDate = new Date().toLocaleString('ru-RU');
+      const reportDate = formatDate(STATS_DATA.generated_at);
       document.getElementById('report-date').textContent = reportDate;
       document.getElementById('footer-date').textContent = reportDate;
     }
@@ -290,6 +290,17 @@ JS: str = """
     function renderExtChart() {
       const canvas = document.getElementById('ext-chart');
       if (!canvas) return;
+      if (typeof Chart === 'undefined') {
+        const entries = Object.entries(STATS_DATA?.ext_distribution || {}).sort((a,b) => b[1]-a[1]);
+        const list = document.createElement('ol');
+        for (const [ext, count] of entries.slice(0, 10)) {
+          const row = document.createElement('li');
+          row.textContent = (ext || 'Без расширения') + ' · ' + count;
+          list.appendChild(row);
+        }
+        canvas.replaceWith(list);
+        return;
+      }
 
       const ctx = canvas.getContext('2d');
       if (!ctx) return;

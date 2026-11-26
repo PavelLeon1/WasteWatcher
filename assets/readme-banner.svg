@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="190" viewBox="0 0 960 190" role="img" aria-labelledby="title desc">
+  <title id="title">WasteWatcher</title>
+  <desc id="desc">Локальная история диска для Windows</desc>
+  <defs>
+    <linearGradient id="sky" x2="0" y2="1" gradientUnits="objectBoundingBox">
+      <stop stop-color="#355f96"/><stop offset="1" stop-color="#0d2041"/>
+    </linearGradient>
+  </defs>
+  <rect width="960" height="190" rx="16" fill="url(#sky)"/>
+  <g fill="#b9dbff">
+    <rect x="47" y="93" width="13" height="20" rx="2"/>
+    <rect x="66" y="75" width="13" height="38" rx="2"/>
+    <rect x="85" y="55" width="13" height="58" rx="2"/>
+  </g>
+  <g font-family="Segoe UI, Arial, sans-serif">
+    <text x="125" y="100" font-size="52" font-weight="700" fill="#fff">WasteWatcher</text>
+    <text x="128" y="136" font-size="22" fill="#cde3ff">Локальная история диска для Windows</text>
+  </g>
+</svg>

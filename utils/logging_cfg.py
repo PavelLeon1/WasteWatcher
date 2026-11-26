@@ -83,31 +83,14 @@ if __name__ == "__main__":
     logger_warning.warning("Warning message (должен видеть)")
     logger_warning.error("Error message (должен видеть)")
 
-    print("\n=== Тест 3: С записью в файл ===")
-    logger_file = setup_logger(verbose=True, log_file="test_logger.log")
-    logger_file.info("Message from test (должен видеть в stdout и файле)")
+    from pathlib import Path
+    from tempfile import TemporaryDirectory
 
-    # Закрываем все handlers чтобы освободить файл
-    for handler in logger_file.handlers:
-        handler.close()
-
-    print("\n=== Проверка файла test_logger.log ===")
-    try:
-        with open("test_logger.log", "r", encoding="utf-8") as f:
-            print(f.read())
-    except FileNotFoundError:
-        print("Файл не создан (возможно, нет прав)")
-
-    # Очистка тестового файла
-    import os
-    import time
-
-    time.sleep(0.1)  # Пауза для освобождения файла
-
-    if os.path.exists("test_logger.log"):
-        try:
-            os.remove("test_logger.log")
-        except (OSError, PermissionError):
-            pass  # Файл заблокирован — не критично
-
-    print("\nlogging_cfg: OK")
+    with TemporaryDirectory() as folder:
+        log_path = Path(folder) / "test_logger.log"
+        logger_file = setup_logger(verbose=True, log_file=str(log_path))
+        logger_file.info("logging self-check")
+        for handler in logger_file.handlers:
+            handler.close()
+        assert "logging self-check" in log_path.read_text(encoding="utf-8")
+    print("logging_cfg: OK")
