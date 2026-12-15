@@ -7,6 +7,7 @@ from tempfile import NamedTemporaryFile
 
 from .history import DATA, PROJECT, History, prepare, safe_file
 from .platform_io import checked_root
+from .recovery import StorageOffline
 
 
 def packaged():
@@ -63,22 +64,37 @@ def chosen_history(parent):
     return history
 
 
-def open_history(override, interactive):
+def history_location(override):
+    """Resolve the destination once, including while its drive is offline."""
     if override is not None:
-        return History(Path(override).absolute())
+        return Path(override).absolute(), False
+    directory = remembered()
+    if directory is not None:
+        return directory, True
+    if not packaged():
+        return DATA, False
+    return None, False
+
+
+def open_location(directory, existing, *, timeout=10):
     try:
-        directory = remembered()
+        return History(directory, timeout=timeout, existing=existing)
+    except FileNotFoundError as exc:
+        if existing:
+            raise StorageOffline("Сохранённая папка недоступна. Подключите диск или выберите другую папку.") from exc
+        raise
+
+
+def open_history(override, interactive):
+    try:
+        directory, existing = history_location(override)
         if directory is not None:
-            if not (directory / "owner").is_file():
-                raise ValueError("Сохранённая папка недоступна. Подключите диск или выберите другую папку.")
-            return History(directory)
+            return open_location(directory, existing)
     except (OSError, ValueError) as exc:
-        if not interactive:
+        if not interactive or override is not None:
             raise
         from .storage_dialog import select_history
         return select_history(problem=str(exc))
-    if not packaged():
-        return History(DATA)
     if not interactive:
         raise ValueError("Откройте WasteWatcher и выберите папку истории или укажите --data-dir.")
     from .storage_dialog import select_history

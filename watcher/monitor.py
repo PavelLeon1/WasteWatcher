@@ -1,5 +1,6 @@
 import logging
 import os
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -7,9 +8,11 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from .history import Busy, PROJECT, exclusive
-from .platform_io import ChangeSignal, background_priority, checked_root, space
+from .history import Busy, PROJECT, exclusive, prepare, setup_log
+from .platform_io import ChangeSignal, background_priority, checked_directory, checked_root, monitor_stop, space
+from .recovery import error_code, log_failure, retry, transient
 from .scanning import BackgroundPace, Cancelled, MIB
+from .storage import history_location, open_location, settings_dir
 
 LOG = logging.getLogger("wastewatcher")
 POLL_SECONDS = 60
@@ -28,21 +31,70 @@ def background_capture(history, root, stop):
     started, cpu = time.monotonic(), time.thread_time()
     try:
         with background_priority():
-            return history.capture(root, stop.is_set, pace=BackgroundPace(stop))
+            return history.capture(root, stop.is_set, pace=BackgroundPace(stop), stop=stop)
     finally:
         LOG.info("background capture elapsed_s=%.2f worker_cpu_s=%.2f",
                  time.monotonic() - started, time.thread_time() - cpu)
 
 
+def run_watch(path, override, *, login=False, verbose=False):
+    # A missing data drive cannot host the log that explains the failure.
+    try:
+        folder = settings_dir()
+        prepare(folder)
+        setup_log(folder, "startup")
+    except (ValueError, OSError):
+        # Explicit --data-dir must still work without writable preferences.
+        if override is None:
+            raise
+    stage = "settings"
+    try:
+        directory, existing = history_location(override)
+        if directory is None:
+            raise ValueError("Сначала выберите папку истории WasteWatcher.")
+        stage = "startup"
+        with monitor_stop(directory) as stop:
+            def open_store():
+                return open_location(directory, existing, timeout=1)
+
+            history = retry(stop, "storage", open_store, startup=True)
+            setup_log(history.directory, "monitor", verbose)
+            stage = "monitor"
+            monitor(history, path, stop, login=login)
+    except Cancelled:
+        LOG.info("stop requested stage=%s", stage)
+    except Exception as exc:
+        LOG.error("observer failed stage=%s error=%s code=%s", stage, type(exc).__name__, error_code(exc))
+        raise
+
+
 def monitor(history, path, shutdown=None, *, login=False):
+    stop = shutdown or threading.Event()
+    try:
+        _monitor(history, path, stop, login)
+    except Cancelled:
+        LOG.info("monitor stopped during retry")
+
+
+def _monitor(history, path, stop, login):
     root = checked_root(path)
     if root.is_relative_to(history.directory):
         raise ValueError("Выбран служебный каталог.")
-    stop = shutdown or threading.Event()
-    with exclusive(history.directory / "monitor.lock"):
+
+    def register():
         with history.connection() as db:
             db.execute("INSERT OR REPLACE INTO monitor VALUES(1,?,?,0)", (str(root), time.time()))
             db.execute("DELETE FROM monitor_note")
+
+    def heartbeat():
+        with history.connection() as db:
+            db.execute("UPDATE monitor SET beat=? WHERE id=1", (time.time(),))
+
+    def note(message):
+        retry(stop, "note", history.note, message)
+
+    with exclusive(history.directory / "monitor.lock"):
+        retry(stop, "register", register)
         # Own SQLite writes must not trigger a new directory measurement.
         signal = None
         worker = ThreadPoolExecutor(max_workers=1)
@@ -54,59 +106,65 @@ def monitor(history, path, shutdown=None, *, login=False):
             next_heartbeat = 0
             scan_after = time.monotonic() + (LOGIN_DELAY if login else 0)
             if login:
-                history.note("первый обход через 2 минуты после запуска")
+                note("первый обход через 2 минуты после запуска")
             changed = False
             LOG.info("monitor started poll=%d interval=%d drop=%d", POLL_SECONDS, FULL_INTERVAL, DROP)
             while not stop.is_set():
-                if history.monitor_state()[2]:
+                if retry(stop, "state", history.monitor_state)[2]:
                     break
                 now = time.monotonic()
                 if job and job.done():
                     try:
                         baseline = job.result().free
                         last = now
-                        history.note("снимок готов")
                     except (Busy, Cancelled) as exc:
                         LOG.info("scan deferred: %s", type(exc).__name__)
-                        history.note("замер отложен")
+                        note("замер отложен")
                         scan_after, last = now + POLL_SECONDS, -float("inf")
                     except Exception as exc:
-                        LOG.exception("background scan failed")
-                        history.note(f"ошибка замера ({type(exc).__name__}), повтор через 5 мин")
+                        log_failure("background_scan", exc)
+                        note(f"ошибка замера ({type(exc).__name__}), повтор через 5 мин")
                         scan_after, last = now + MIN_SCAN_INTERVAL, -float("inf")
+                    else:
+                        note("снимок готов")
                     job = None
                 if signal and signal.changed():
                     changed = True
                 if now >= next_poll:
                     next_poll = now + POLL_SECONDS
                     try:
-                        checked_root(root)
-                        current = str(root.stat().st_dev)
+                        _, root_info = checked_directory(root)
+                        current = str(root_info.st_dev)
                         free = space(root)
+                    except (OSError, ValueError) as exc:
+                        log_failure("volume", exc)
+                        note("том недоступен")
+                    else:
                         if current != volume:
                             last = -float("inf")
                             volume = current
-                        history.sample(root, volume, time.time(), free)
+                        retry(stop, "sample", history.sample, root, volume, time.time(), free)
                         if job is None and now >= scan_after and due(now, last, baseline, free, changed):
                             last, changed, baseline = now, False, free
-                            history.note("сканирование")
+                            note("сканирование")
                             job = worker.submit(background_capture, history, root, stop)
-                    except (OSError, ValueError):
-                        LOG.exception("volume unavailable")
-                        history.note("том недоступен")
                 if now >= next_heartbeat:
-                    next_heartbeat = now + 12
-                    with history.connection() as db:
-                        db.execute("UPDATE monitor SET beat=? WHERE id=1", (time.time(),))
+                    retry(stop, "heartbeat", heartbeat)
+                    next_heartbeat = time.monotonic() + 12
                 stop.wait(3)
         finally:
             stop.set()
             worker.shutdown(wait=True)
             if signal:
                 signal.close()
-            with history.connection() as db:
-                db.execute("DELETE FROM monitor WHERE id=1")
-            LOG.info("monitor stopped")
+            try:
+                with history.connection() as db:
+                    db.execute("DELETE FROM monitor WHERE id=1")
+            except sqlite3.OperationalError as exc:
+                if not transient(exc, False):
+                    raise
+                LOG.warning("cleanup skipped stage=unregister code=%s", error_code(exc))
+        LOG.info("monitor stopped")
 
 
 def command(root, directory=None):

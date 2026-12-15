@@ -19,34 +19,38 @@ def main(argv=None):
     if args.after_login and not args.watch:
         parser.error("--after-login используется с --watch")
     from watcher.history import Busy, setup_log
-    from watcher.storage import open_history
-    from watcher.monitor import monitor
-    from watcher.platform_io import checked_root
+    from watcher.storage import history_location, open_history
+    from watcher.monitor import run_watch
+    from watcher.platform_io import checked_root, signal_monitor
     from watcher.views import size
 
     try:
-        history = open_history(args.data_dir, not (args.scan or args.watch or args.stop))
+        default = os.environ.get("SystemDrive", "C:") + "\\" if os.name == "nt" else "/"
+        if args.watch:
+            run_watch(args.path or default, args.data_dir, login=args.after_login, verbose=args.verbose)
+            return 0
+        if args.stop and signal_monitor(history_location(args.data_dir)[0]):
+            return 0
+        history = open_history(args.data_dir, not (args.scan or args.stop))
         if history is None:
             return 0
-        role = "monitor" if args.watch else ("cli" if args.scan or args.stop else "desktop")
+        role = "cli" if args.scan or args.stop else "desktop"
         setup_log(history.directory, role, args.verbose)
         if args.stop:
             history.stop_monitor()
             return 0
         target = args.path
-        if not target and not (args.scan or args.watch):
+        if not target and not args.scan:
             import time
             active = history.monitor_state()
             if active and time.time() - active[1] < 30 and os.path.isdir(active[0]):
                 target = active[0]
-        root = checked_root(target or (os.environ.get("SystemDrive", "C:") + "\\" if os.name == "nt" else "/"))
+        root = checked_root(target or default)
         if args.scan:
             result = history.capture(root)
             used = sum(values[1] for values in result.folders.values())
             if sys.stdout:
                 print(f"Снимок сохранён. Измерено {size(used)}. Мест с пропусками: {len(result.holes)}.")
-        elif args.watch:
-            monitor(history, root, login=args.after_login)
         else:
             from watcher.desktop import launch
             launch(history, root, explicit_storage=args.data_dir is not None, verbose=args.verbose)

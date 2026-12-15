@@ -5,6 +5,8 @@ from pathlib import PureWindowsPath
 
 from .scanning import ancestors, comparable_folders
 
+LAST_TWO = "Два последних снимка"
+
 
 def file_kind(root, path):
     full = PureWindowsPath(root) / path
@@ -30,7 +32,7 @@ def file_kind(root, path):
 def skip_group(reason):
     if reason == "нет доступа":
         return "Нет доступа"
-    if reason.startswith("ссылка") or reason == "данные WasteWatcher":
+    if reason.startswith("ссылка") or reason in ("данные WasteWatcher", "загрузка при открытии"):
         return "Исключено из обхода"
     if "изменил" in reason or "исчез" in reason:
         return "Ссылка или смена пути"
@@ -64,8 +66,8 @@ def child_index(paths):
     return index
 
 
-def folder_changes(before, after):
-    rows = list(comparable_folders(before, after))
+def folder_changes(before, after, *, coverage=None):
+    rows = list(comparable_folders(before, after, coverage=coverage))
     direct = {p: (a, b) for p, a, b, d in rows if d}
     # Only branches with a measured change need before/after navigation.
     movement = {}
@@ -97,12 +99,25 @@ def signed(value):
     return ("+" if value > 0 else "") + size(value)
 
 
+def link_notice(coverage):
+    notes = []
+    if coverage.legacy:
+        notes.append("В старом снимке нет идентификаторов файлов. Смена числа ссылок может исказить сравнение.")
+    if coverage.excluded_before or coverage.excluded_after:
+        notes.append(f"Вне сравнения из-за пропусков у файлов с жёсткими ссылками — "
+                     f"{size(coverage.excluded_before)} в начале и {size(coverage.excluded_after)} в конце.")
+    return " ".join(notes)
+
+
 def stamp(value):
     return datetime.fromtimestamp(value).strftime("%d.%m %H:%M")
 
 
 def bounds(period, start="", end=""):
     now = datetime.now()
+    if period == LAST_TWO:
+        # Candidate range. The history query supplies the actual boundaries.
+        return 0, now.timestamp()
     if period == "С запуска Windows":
         from .platform_io import tick_count
         end = now.timestamp()

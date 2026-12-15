@@ -1,19 +1,40 @@
 """Read-only filesystem measurements. No file contents or volume handles."""
 import ctypes as ct
+import hashlib
 import logging
 import os
 import stat
+import threading
 from contextlib import contextmanager
 from pathlib import Path
 
 
-def indirect(info):
+# RECALL_ON_OPEN has the same value as EA in non-enumeration metadata.
+RECALL_ON_OPEN = 0x40000
+INDIRECT_FLAGS = 0x1000 | 0x400 | 0x400000  # offline, reparse, recall on data
+
+
+def indirect(info, *, path=None):
+    """DirEntry attributes by default. Supply the path for lstat metadata."""
     flags = getattr(info, "st_file_attributes", 0)
-    # Offline, reparse point, recall on open or data access.
-    return stat.S_ISLNK(info.st_mode) or bool(flags & (0x1000 | 0x400 | 0x40000 | 0x400000))
+    if stat.S_ISLNK(info.st_mode) or flags & INDIRECT_FLAGS:
+        return True
+    if not flags & RECALL_ON_OPEN:
+        return False
+    if path is None or os.name != "nt" or not path.name:
+        return True
+    # Confirm ambiguous lstat results with directory enumeration. This also
+    # covers a user-selected root that never passed through os.scandir.
+    listed = listed_attributes(path)
+    return bool(listed & (INDIRECT_FLAGS | RECALL_ON_OPEN) or (listed ^ flags) & 0x10)
 
 
 def checked_root(path):
+    return checked_directory(path)[0]
+
+
+def checked_directory(path):
+    """Return the validated path and the leaf metadata from this check only."""
     root = Path(os.path.abspath(path))
     if os.name == "nt" and (root.drive.startswith("\\") or len(root.drive) != 2):
         raise ValueError("Выберите каталог на локальном диске.")
@@ -21,9 +42,9 @@ def checked_root(path):
         raise ValueError("Сетевые диски исключены из локального наблюдения.")
     for part in (*reversed(root.parents), root):
         info = part.lstat()
-        if indirect(info) or not stat.S_ISDIR(info.st_mode):
+        if indirect(info, path=part) or not stat.S_ISDIR(info.st_mode):
             raise ValueError(f"Путь проходит через ссылку, облачный объект или файл: {part}")
-    return root
+    return root, info
 
 
 if os.name == "nt":
@@ -40,6 +61,8 @@ if os.name == "nt":
     create = api("CreateFileW", wt.HANDLE, wt.LPCWSTR, wt.DWORD, wt.DWORD,
                  wt.LPVOID, wt.DWORD, wt.DWORD, wt.HANDLE)
     close = api("CloseHandle", wt.BOOL, wt.HANDLE)
+    find_first = api("FindFirstFileW", wt.HANDLE, wt.LPCWSTR, ct.POINTER(wt.WIN32_FIND_DATAW))
+    find_close = api("FindClose", wt.BOOL, wt.HANDLE)
     by_handle = api("GetFileInformationByHandle", wt.BOOL, wt.HANDLE, wt.LPVOID)
     extended = api("GetFileInformationByHandleEx", wt.BOOL, wt.HANDLE, ct.c_int, wt.LPVOID, wt.DWORD)
     disk_space = api("GetDiskFreeSpaceExW", wt.BOOL, wt.LPCWSTR, wt.LPVOID, wt.LPVOID, wt.LPVOID)
@@ -48,6 +71,9 @@ if os.name == "nt":
     change_next = api("FindNextChangeNotification", wt.BOOL, wt.HANDLE)
     change_close = api("FindCloseChangeNotification", wt.BOOL, wt.HANDLE)
     wait_one = api("WaitForSingleObject", wt.DWORD, wt.HANDLE, wt.DWORD)
+    create_event = api("CreateEventW", wt.HANDLE, wt.LPVOID, wt.BOOL, wt.BOOL, wt.LPCWSTR)
+    open_event = api("OpenEventW", wt.HANDLE, wt.DWORD, wt.BOOL, wt.LPCWSTR)
+    set_event = api("SetEvent", wt.BOOL, wt.HANDLE)
     current_thread = api("GetCurrentThread", wt.HANDLE)
     tick_count = api("GetTickCount64", ct.c_ulonglong)
     set_thread_priority = api("SetThreadPriority", wt.BOOL, wt.HANDLE, ct.c_int)
@@ -64,6 +90,70 @@ if os.name == "nt":
 
     class Compression(ct.Structure):
         _fields_ = [("size", ct.c_longlong), ("format", wt.WORD), ("details", ct.c_byte * 6)]
+
+
+def _event_name(directory):
+    key = os.path.normcase(os.path.abspath(directory)).encode("utf-16le")
+    return "Local\\WasteWatcher.stop." + hashlib.sha256(key).hexdigest()
+
+
+class _WindowsStop:
+    """Manual-reset event shared by the monitor and its scan thread."""
+    def __init__(self, handle):
+        self.handle = handle
+
+    def set(self):
+        if not set_event(self.handle):
+            raise ct.WinError(ct.get_last_error())
+
+    def is_set(self):
+        return self.wait(0)
+
+    def wait(self, seconds):
+        status = wait_one(self.handle, int(seconds * 1000))
+        if status == 0xFFFFFFFF:
+            raise ct.WinError(ct.get_last_error())
+        return status == 0
+
+
+@contextmanager
+def monitor_stop(directory):
+    """Keep stop available even before SQLite opens or while a writer holds it."""
+    if os.name != "nt":
+        yield threading.Event()
+        return
+    ct.set_last_error(0)
+    handle = create_event(None, True, False, _event_name(directory))
+    if not handle:
+        raise ct.WinError(ct.get_last_error())
+    try:
+        if ct.get_last_error() == 183:  # ERROR_ALREADY_EXISTS
+            raise FileExistsError("Фоновый наблюдатель уже запущен или ожидает хранилище.")
+        yield _WindowsStop(handle)
+    finally:
+        close(handle)
+
+
+def monitor_running(directory):
+    if os.name != "nt":
+        return False
+    handle = open_event(0x00100000, False, _event_name(directory))  # SYNCHRONIZE
+    if not handle:
+        return False
+    close(handle)
+    return True
+
+
+def signal_monitor(directory):
+    if os.name != "nt" or directory is None:
+        return False
+    handle = open_event(2, False, _event_name(directory))  # EVENT_MODIFY_STATE
+    if not handle:
+        return False
+    try:
+        return bool(set_event(handle))
+    finally:
+        close(handle)
 
 
 @contextmanager
@@ -83,11 +173,21 @@ def native_path(path):
     return "\\\\?\\" + str(path)
 
 
+def listed_attributes(path):
+    data = wt.WIN32_FIND_DATAW()
+    handle = find_first(native_path(path), ct.byref(data))
+    if handle == invalid:
+        raise ct.WinError(ct.get_last_error())
+    try:
+        return data.dwFileAttributes
+    finally:
+        find_close(handle)
+
+
 def file_measure(path, info):
-    """Return logical bytes, allocated bytes and identity for multiply linked files."""
+    """Return lengths and (volume-local file ID, link count) from one handle."""
     if os.name != "nt":
-        identity = (info.st_dev, info.st_ino) if info.st_nlink > 1 else None
-        return info.st_size, info.st_blocks * 512, identity
+        return info.st_size, info.st_blocks * 512, (info.st_ino, info.st_nlink)
     # FILE_READ_ATTRIBUTES, share read/write/delete, OPEN_EXISTING,
     # FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_OPEN_NO_RECALL.
     handle = create(native_path(path), 0x80, 7, None, 3, 0x00200000 | 0x00100000, None)
@@ -97,7 +197,9 @@ def file_measure(path, info):
         basic, standard = Basic(), Standard()
         if not by_handle(handle, ct.byref(basic)):
             raise ct.WinError(ct.get_last_error())
-        if basic.attrs & (0x10 | 0x400 | 0x1000 | 0x40000 | 0x400000):
+        # The enumeration already excluded RECALL_ON_OPEN. On the handle
+        # the same bit denotes extended attributes and is safe to retain.
+        if basic.attrs & (0x10 | INDIRECT_FLAGS):
             raise OSError("Объект изменился во время обхода")
         if not extended(handle, 1, ct.byref(standard), ct.sizeof(standard)):
             raise ct.WinError(ct.get_last_error())
@@ -107,8 +209,7 @@ def file_measure(path, info):
             if not extended(handle, 8, ct.byref(comp), ct.sizeof(comp)):
                 raise ct.WinError(ct.get_last_error())
             allocated = comp.size
-        identity = (basic.volume, basic.id_hi, basic.id_lo) if basic.links > 1 else None
-        return standard.length, allocated, identity
+        return standard.length, allocated, ((basic.id_hi << 32) | basic.id_lo, standard.links)
     finally:
         close(handle)
 

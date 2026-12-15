@@ -10,7 +10,8 @@ import time
 import zlib
 from pathlib import Path
 
-from .platform_io import checked_root, indirect
+from .platform_io import checked_directory, checked_root, indirect, signal_monitor
+from .recovery import retry
 from .scanning import Cancelled, Snapshot, scan
 
 PROJECT = Path(sys.executable).parent if getattr(sys, "frozen", False) else Path(__file__).resolve().parents[1]
@@ -29,17 +30,19 @@ def safe_file(path):
         info = path.lstat()
     except FileNotFoundError:
         return
-    if indirect(info) or not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+    if indirect(info, path=path) or not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
         raise ValueError(f"Небезопасный путь для данных приложения: {path}")
 
 
-def prepare(directory):
-    checked_root(directory.parent)
-    try:
-        directory.mkdir()
-        created = True
-    except FileExistsError:
-        created = False
+def prepare(directory, *, existing=False):
+    created = False
+    if not existing:
+        checked_root(directory.parent)
+        try:
+            directory.mkdir()
+            created = True
+        except FileExistsError:
+            pass
     checked_root(directory)
     marker = directory / "owner"
     safe_file(marker)
@@ -63,7 +66,9 @@ def setup_log(directory, role, verbose=False):
         delay=True,
     )
     handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(threadName)s %(message)s"))
-    LOG.setLevel(logging.DEBUG if verbose else logging.INFO)
+    level = logging.DEBUG if verbose else logging.INFO
+    handler.setLevel(level)
+    LOG.setLevel(level)
     LOG.addHandler(handler)
 
 
@@ -85,9 +90,10 @@ def exclusive(path):
 
 
 class History:
-    def __init__(self, directory=DATA):
+    def __init__(self, directory=DATA, *, timeout=10, existing=False):
+        self.timeout = timeout
         self.directory = Path(directory)
-        prepare(self.directory)
+        prepare(self.directory, existing=existing)
         info = self.directory.lstat()
         self.identity = (info.st_dev, info.st_ino)
         self.path = self.directory / "history.sqlite3"
@@ -96,8 +102,8 @@ class History:
             if app_id != APP_ID:
                 if app_id or db.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone():
                     raise ValueError("Файл базы принадлежит другому приложению.")
-            db.executescript(f"""
-                PRAGMA application_id={APP_ID};
+                db.execute(f"PRAGMA application_id={APP_ID}")
+            db.executescript("""
                 CREATE TABLE IF NOT EXISTS snaps(
                     id INTEGER PRIMARY KEY, target TEXT, volume TEXT, at REAL, body BLOB);
                 CREATE INDEX IF NOT EXISTS snap_time ON snaps(target, volume, at);
@@ -111,12 +117,12 @@ class History:
 
     @contextlib.contextmanager
     def connection(self):
-        info = checked_root(self.directory).lstat()
+        _, info = checked_directory(self.directory)
         if (info.st_dev, info.st_ino) != self.identity:
             raise ValueError("Каталог данных изменился. Требуется повторный запуск.")
         for suffix in ("", "-journal", "-wal", "-shm"):
             safe_file(Path(str(self.path) + suffix))
-        db = sqlite3.connect(self.path, timeout=10)
+        db = sqlite3.connect(self.path, timeout=self.timeout)
         try:
             db.execute("PRAGMA max_page_count=65536")
             with db:
@@ -140,9 +146,16 @@ class History:
         with self.connection() as db:
             return tuple(db.execute(query + order + " LIMIT 1", args).fetchone() for order in ("ASC", "DESC"))
 
-    def save(self, snap):
+    def save(self, snap, *, stop=None):
         target = os.path.normcase(snap.root)
         body = zlib.compress(json.dumps(snap.data(), ensure_ascii=True, separators=(",", ":")).encode(), 3)
+        if stop is None:
+            self._store(snap, target, body)
+        else:
+            retry(stop, "snapshot", self._store, snap, target, body)
+        LOG.info("snapshot saved bytes=%d", len(body))
+
+    def _store(self, snap, target, body):
         now = snap.finished
         with self.connection() as db:
             db.execute("DELETE FROM snaps WHERE at < ?", (now - 30 * 86400,))
@@ -165,12 +178,13 @@ class History:
                        (target, snap.volume, now, body))
             db.execute("INSERT INTO samples VALUES(?,?,?,?)", (target, snap.volume, now, snap.free))
             db.execute("DELETE FROM samples WHERE at < ?", (now - 30 * 86400,))
-        LOG.info("snapshot saved bytes=%d", len(body))
 
-    def index(self, root, volume, start=0, end=float("inf")):
+    def index(self, root, volume, start=0, end=float("inf"), *, last_two=False):
+        order = "at DESC,id DESC LIMIT 2" if last_two else "at,id"
         with self.connection() as db:
-            return db.execute("SELECT id,at FROM snaps WHERE target=? AND volume=? AND at BETWEEN ? AND ? ORDER BY at,id",
+            rows = db.execute("SELECT id,at FROM snaps WHERE target=? AND volume=? AND at BETWEEN ? AND ? ORDER BY " + order,
                               (os.path.normcase(str(root)), volume, start, end)).fetchall()
+        return rows[::-1] if last_two else rows
 
     def load(self, key):
         with self.connection() as db:
@@ -179,13 +193,13 @@ class History:
             raise ValueError("Снимок больше не хранится")
         return Snapshot(**json.loads(zlib.decompress(row[0])))
 
-    def capture(self, root, cancelled=lambda: False, progress=lambda files, folders: None, *, pace=None):
+    def capture(self, root, cancelled=lambda: False, progress=lambda files, folders: None, *, pace=None, stop=None):
         with exclusive(self.directory / "scan.lock"):
             LOG.info("scan started")
             result = scan(root, self.directory, cancelled, progress, pace)
             if cancelled():
                 raise Cancelled()
-            self.save(result)
+            self.save(result, stop=stop)
             return result
 
     def monitor_state(self):
@@ -198,5 +212,7 @@ class History:
             db.execute("INSERT OR REPLACE INTO monitor_note VALUES(1,?)", (text,))
 
     def stop_monitor(self):
+        if signal_monitor(self.directory):
+            return
         with self.connection() as db:
             db.execute("UPDATE monitor SET stop=1 WHERE id=1")

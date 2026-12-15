@@ -3,9 +3,115 @@ import time
 import tkinter as tk
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from watcher.desktop import Window, fill, render_page
 from watcher.history import History, PROJECT
+from watcher.scanning import Snapshot
+from watcher.views import LAST_TWO
+
+
+class MapAndPeriodTest(unittest.TestCase):
+    def setUp(self):
+        scratch = PROJECT / "tmp"
+        scratch.mkdir(exist_ok=True)
+        tmp = tempfile.TemporaryDirectory(dir=scratch)
+        self.addCleanup(tmp.cleanup)
+        base = Path(tmp.name)
+        self.root = base / "drive"
+        self.root.mkdir()
+        self.db = History(base / "state")
+        self.win = tk.Tk()
+        self.win.withdraw()
+        self.addCleanup(self.win.destroy)
+        self.ui = Window(self.win, self.db, self.root)
+        self.addCleanup(self.ui.jobs.shutdown, wait=True)
+        self.ui.fetch_job.result(timeout=10)
+        self.ui.fetch_job = None
+
+    def test_map_repaints_do_not_register_callbacks_and_clicks_use_current_tiles(self):
+        ui, win = self.ui, self.win
+        win.geometry("1100x780+16000+16000")
+        win.deiconify()
+        ui.tabs.select(1)
+        win.update()
+        ui.map_items = [(f"folder-{i}", 1) for i in range(16)]
+        ui.map_direct = 0
+        ui.paint_map()
+        c = ui.canvas
+        registered = tuple(c._tclCommands)
+        for _ in range(1000):
+            ui.paint_map()
+        self.assertEqual(tuple(c._tclCommands), registered)
+        self.assertEqual(len(ui.tile_paths), 16)
+
+        def click(x, y):
+            c.event_generate("<Motion>", x=x, y=y)
+            c.event_generate("<ButtonPress-1>", x=x, y=y)
+            c.event_generate("<ButtonRelease-1>", x=x, y=y)
+
+        with patch.object(ui, "move") as move, patch.object(ui, "show_map_files") as files:
+            ui.map_items = [("new-path", 100)]
+            ui.paint_map()
+            click(10, 10)  # label
+            click(c.winfo_width()//2, c.winfo_height()//2)  # rectangle
+            self.assertEqual(move.call_count, 2)
+            move.assert_called_with("map", "new-path")
+            ui.map_items = []
+            ui.map_direct = 1
+            ui.has_pair = True
+            ui.paint_map()
+            click(10, 10)
+            files.assert_called_once_with()
+            ui.map_direct = 0
+            ui.paint_map()
+            self.assertFalse(ui.tile_paths)
+            click(10, 10)
+            self.assertEqual(move.call_count, 2)
+
+    def test_last_two_uses_matching_snapshots_and_graph_interval(self):
+        ui = self.ui
+        now = time.time()
+        volume = str(self.root.stat().st_dev)
+
+        def select(period):
+            ui.period.set(period)
+            ui.period_changed()
+            ui.request()
+            ui.accept(ui.fetch_job.result(timeout=10))
+            ui.fetch_job = None
+
+        def save(at, value, target=self.root, drive=volume):
+            self.db.save(Snapshot(str(target), drive, at-1, at, 1000-value,
+                                  folders={".": [value, value, 1]}))
+
+        self.db.sample(self.root, volume, now-9000, 1000)
+        select(LAST_TWO)
+        self.assertEqual(ui.samples, [])
+        self.assertIsNone(ui.snapshot)
+        save(now-8500, 10)
+        select(LAST_TWO)
+        self.assertFalse(ui.has_pair)
+        self.assertEqual(ui.samples, [(now-8500, 990)])
+        save(now-4050, 30)
+        self.db.sample(self.root, volume, now-1000, 955)
+        save(now-30, 70)
+        save(now-20, 200, drive="other-volume")
+        save(now-10, 300, target=self.root / "other-folder")
+        self.db.sample(self.root, volume, now-5, 920)
+        select("Последний час")
+        self.assertFalse(ui.has_pair)
+        self.assertIn(LAST_TWO, ui.detail.cget("text"))
+        self.assertEqual(ui.samples[-1], (now-5, 920))
+        select(LAST_TWO)
+        self.assertTrue(ui.has_pair)
+        self.assertEqual(ui.direct["."], (30, 70))
+        self.assertEqual(ui.samples, [(now-4050, 970), (now-1000, 955), (now-30, 930)])
+        save(now-1, 80)
+        ui.request()
+        ui.accept(ui.fetch_job.result(timeout=10))
+        self.assertEqual(ui.direct["."], (70, 80))
+        self.assertEqual(ui.samples, [(now-30, 930), (now-5, 920), (now-1, 920)])
 
 
 class DesktopTest(unittest.TestCase):

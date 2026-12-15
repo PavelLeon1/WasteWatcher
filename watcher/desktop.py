@@ -1,4 +1,3 @@
-import logging
 from bisect import bisect_left
 import os
 import queue
@@ -15,10 +14,11 @@ from .appearance import BG, INK, MUTED, NAV, NAV_TEXT, ACCENT, brand, decorate, 
 from .history import Busy, setup_log
 from .help_dialog import show_help
 from .monitor import set_startup, start_background, startup_commands, startup_value
-from .platform_io import checked_root
-from .scanning import Cancelled, subtree_sizes
-from .views import (bounds, chart_points, child_index, file_differences, file_kind,
-                    folder_changes, observation_summary, signed, size, skip_group, stamp, tiles)
+from .platform_io import checked_root, monitor_running, signal_monitor
+from .recovery import log_failure
+from .scanning import Cancelled, LinkCoverage, subtree_sizes
+from .views import (LAST_TWO, bounds, chart_points, child_index, file_differences, file_kind,
+                    folder_changes, link_notice, observation_summary, signed, size, skip_group, stamp, tiles)
 
 COLORS = ["#2e5488", "#2c67a2", "#35567a", "#385b9b", "#366287", "#475b84"]
 MAP_MODES = ("Занято сейчас", "Прирост", "Уменьшение")
@@ -252,10 +252,10 @@ class Window:
         periodbar = row_frame(page)
         ttk.Label(periodbar, text="Период", foreground=MUTED).pack(side="left", padx=(0, 8))
         self.period = tk.StringVar(value="Сегодня")
-        periods = ["Сегодня", "Последний час", "7 дней", "30 дней", "Свой период"]
+        periods = ["Сегодня", "Последний час", LAST_TWO, "7 дней", "30 дней", "Свой период"]
         if os.name == "nt":
             periods.insert(1, "С запуска Windows")
-        self.period_box = ttk.Combobox(periodbar, width=20, state="readonly", textvariable=self.period, values=periods)
+        self.period_box = ttk.Combobox(periodbar, width=23, state="readonly", textvariable=self.period, values=periods)
         self.period_box.pack(side="left")
         self.period_box.bind("<<ComboboxSelected>>", self.period_changed)
         self.dates = ttk.Frame(page)
@@ -305,6 +305,8 @@ class Window:
         self.canvas = tk.Canvas(current, height=215, background="white", highlightthickness=0)
         self.canvas.pack(fill="x", pady=4)
         self.canvas.bind("<Configure>", lambda e: self.paint_map())
+        self.tile_paths = {}
+        self.canvas.bind("<Button-1>", self.click_map)
         self.map_rows = table(current, [("Папка", 360), ("На диске", 125)])
         self.map_rows.bind("<Double-1>", self.enter_map)
         ttk.Label(big, text="До 200 файлов по занятому месту, от большего к меньшему. Назначение определено по пути.",
@@ -389,7 +391,7 @@ class Window:
         if self.scan_job or self.closing:
             messagebox.showinfo("Хранилище", "Дождитесь завершения замера или отмените его.", parent=self.win)
             return
-        if self.starting_monitor is not None and self.starting_monitor.poll() is None:
+        if monitor_running(self.db.directory) or (self.starting_monitor is not None and self.starting_monitor.poll() is None):
             messagebox.showinfo("Хранилище", "Дождитесь запуска фонового наблюдения и остановите его.", parent=self.win)
             return
         state = self.db.monitor_state()
@@ -462,8 +464,12 @@ class Window:
 
     def watch(self):
         try:
-            state = self.db.monitor_state()
-            if state and time.time() - state[1] < 30:
+            requested = signal_monitor(self.db.directory)
+            state = None if requested else self.db.monitor_state()
+            if requested:
+                self.indicator.configure(text="Наблюдение останавливается")
+                self.refresh_at = 0
+            elif state and time.time() - state[1] < 30:
                 self.db.stop_monitor()
             else:
                 if self.starting_monitor is not None and self.starting_monitor.poll() is None:
@@ -484,27 +490,32 @@ class Window:
     def request(self):
         first, end = bounds(*self.period_settings)
         boot = first if self.period_settings[0] == "С запуска Windows" else None
+        last_two = self.period_settings[0] == LAST_TWO
         root, revision, previous, chart_key = self.root, self.revision, self.cache_key, self.chart_key
         def read():
             volume = str(root.stat().st_dev)
-            index = self.db.index(root, volume, first, end)
-            edges = self.db.timeline_edges(root, volume, first, end)
+            index = self.db.index(root, volume, first, end, last_two=last_two)
+            interval = (first, end)
+            if last_two:
+                interval = (index[0][1], index[-1][1]) if index else None
+            edges = self.db.timeline_edges(root, volume, *interval) if interval else ()
             chart = None
             if edges != chart_key:
-                points = self.db.timeline(root, volume, first, end)
+                points = self.db.timeline(root, volume, *interval) if interval else []
                 gaps, summary = observation_summary(points, boot)
                 chart = (chart_points(points), gaps, summary)
-            key = (index[0][0], index[-1][0]) if index else ()
+            key = (index[0], index[-1]) if index else ()
             update = None
             if key != previous:
-                latest = self.db.load(key[-1]) if key else None
-                earliest = self.db.load(key[0]) if len(index) > 1 else None
-                changes, direct, movement = folder_changes(earliest, latest) if earliest else ({},{},{})
+                latest = self.db.load(index[-1][0]) if index else None
+                earliest = self.db.load(index[0][0]) if len(index) > 1 else None
+                coverage = LinkCoverage()
+                changes, direct, movement = folder_changes(earliest, latest, coverage=coverage) if earliest else ({},{},{})
                 sizes = subtree_sizes(latest) if latest else {}
-                baseline = (earliest.finished, earliest.free) if earliest else None
+                baseline = (earliest.finished, earliest.free, link_notice(coverage)) if earliest else None
                 files = file_differences(earliest, latest) if earliest else []
                 # Tk needs the index and displayed details, not 100k+ per-directory stat lists.
-                display = replace(latest, folders={}, recent=[]) if latest else None
+                display = replace(latest, folders={}, recent=[], single_index=None, hard_links=[]) if latest else None
                 update = (display, baseline, sizes, child_index(sizes), changes, direct, movement, child_index(movement), files)
             return revision, key, edges, chart, update, self.db.monitor_state()
         self.fetch_job = self.jobs.submit(read)
@@ -513,12 +524,15 @@ class Window:
         revision, key, edges, chart, update, state = payload
         if revision != self.revision:
             return
-        active = state and time.time() - state[1] < 30
+        fresh = state and time.time() - state[1] < 30
+        active = fresh or monitor_running(self.db.directory)
         if active:
             self.starting_monitor = None
         self.watch_button.configure(text="Остановить фон" if active else "Наблюдать в фоне")
         self.arrange_controls()
-        if active:
+        if active and not fresh:
+            indicator = "Фоновый процесс запущен. Ожидается обновление состояния в базе."
+        elif active:
             indicator = "Наблюдение останавливается" if state[2] else f"Наблюдение · {state[0]} · {state[3]}"
         elif self.login.get():
             indicator = "Сейчас фон выключен. Наблюдение начнётся при следующем входе в Windows."
@@ -547,13 +561,17 @@ class Window:
         if latest:
             self.metric.configure(text=f"Свободно на момент снимка   {size(latest.free)}")
             self.detail.configure(text=f"Первый замер в периоде · {stamp(latest.finished)}. Следующий снимок позволит сравнить папки.")
+        if not first and self.period_settings[0] == "Последний час":
+            detail = f"Один снимок в {stamp(latest.finished)}." if latest else "За час нет завершённых снимков."
+            self.detail.configure(text=f"{detail} Для сравнения за более длинный интервал выберите «{LAST_TWO}».")
         if first:
             change = first[1] - latest.free
             explained = sum(new - old for old, new in self.direct.values())
             self.metric.configure(text=f"Изменение занятого места на томе   {signed(change)}")
             self.detail.configure(text=f"{stamp(first[0])} — {stamp(latest.finished)}   ·   "
                                   f"В сопоставимых папках {signed(explained)}   ·   "
-                                  f"Остальная разница по тому {signed(change - explained)}")
+                                  f"Остальная разница по тому {signed(change - explained)}"
+                                  + ("\n" + first[2] if first[2] else ""))
         self.map_page()
         self.change_page()
         self.big_path.set("")
@@ -585,7 +603,7 @@ class Window:
                 except Busy as exc:
                     self.status.configure(text=str(exc))
                 except Exception as exc:
-                    logging.getLogger("wastewatcher").exception("manual scan failed")
+                    log_failure("manual_scan", exc)
                     self.status.configure(text="Ошибка замера: " + str(exc))
             if self.closing:
                 if not self.scan_job:
@@ -601,7 +619,7 @@ class Window:
         except Exception as exc:
             self.status.configure(text=f"Ошибка чтения истории: {exc}")
             self.refresh_at = time.monotonic() + 5
-            logging.getLogger("wastewatcher").exception("refresh failed")
+            log_failure("refresh", exc)
         self.tick_timer = self.win.after(250, self.tick)
 
     def inspect_graph(self, event):
@@ -754,6 +772,7 @@ class Window:
     def paint_map(self):
         c = self.canvas
         c.delete("all")
+        self.tile_paths.clear()
         items = [(key, val) for key, val in getattr(self, "map_items", []) if val > 0]
         shown = items[:16]
         rest = sum(val for _, val in items[16:])
@@ -769,6 +788,7 @@ class Window:
             ["#994b2d", "#a65932", "#884a36", "#a04c26"] if mode == MAP_MODES[1] else ["#326799", "#285887", "#254774", "#336b9f"])
         for i, ((key, value), (x,y,tw,th)) in enumerate(tiles(shown, 0, 0, w, h)):
             tag = f"tile{i}"
+            self.tile_paths[tag] = key
             c.create_rectangle(x, y, x+tw, y+th, fill=palette[i % len(palette)], outline="white", width=2, tags=tag)
             space = tw - px(c,14)
             if self.chart_font.measure(size(value)) <= space and th >= 2*self.chart_font.metrics("linespace") + px(c,12):
@@ -783,10 +803,17 @@ class Window:
                             high = mid-1
                     label = label[:low]+"…"
                 c.create_text(x+px(c,7), y+px(c,6), text=label+"\n"+size(value), fill="white", anchor="nw", tags=tag)
-            if key:
-                c.tag_bind(tag, "<Button-1>", lambda event, path=key: self.move("map", path))
-            elif key == "" and self.has_pair:
-                c.tag_bind(tag, "<Button-1>", lambda event: self.show_map_files())
+
+    def click_map(self, event):
+        # Text and rectangle share a tag. One binding lasts for the entire canvas.
+        for tag in self.canvas.gettags("current"):
+            path = self.tile_paths.get(tag)
+            if path:
+                self.move("map", path)
+                return
+            if path == "" and self.has_pair:
+                self.show_map_files()
+                return
 
     def enter_map(self, event):
         iid = self.map_rows.identify_row(event.y)
