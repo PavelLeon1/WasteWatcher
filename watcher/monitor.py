@@ -6,13 +6,14 @@ import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 from pathlib import Path
 
 from .history import Busy, PROJECT, exclusive, prepare, setup_log
-from .platform_io import ChangeSignal, background_priority, checked_directory, checked_root, monitor_stop, space
-from .recovery import error_code, log_failure, retry, transient
+from .platform_io import ChangeSignal, background_priority, checked_directory, monitor_stop, space
+from .recovery import error_code, log_failure, offline, retry, storage_full
 from .scanning import BackgroundPace, Cancelled, MIB
-from .storage import history_location, open_location, settings_dir
+from .storage import history_location, open_location, remembered, settings_dir
 
 LOG = logging.getLogger("wastewatcher")
 POLL_SECONDS = 60
@@ -37,7 +38,7 @@ def background_capture(history, root, stop):
                  time.monotonic() - started, time.thread_time() - cpu)
 
 
-def run_watch(path, override, *, login=False, verbose=False):
+def run_watch(path, override, *, login=False, verbose=False, require_existing=False):
     # A missing data drive cannot host the log that explains the failure.
     try:
         folder = settings_dir()
@@ -53,6 +54,13 @@ def run_watch(path, override, *, login=False, verbose=False):
         if directory is None:
             raise ValueError("Сначала выберите папку истории WasteWatcher.")
         stage = "startup"
+        existing = existing or require_existing
+        if override is not None and not existing:
+            # A formerly registered --data-dir may name the remembered folder.
+            try:
+                existing = remembered() == directory
+            except (OSError, ValueError):
+                pass  # An explicit independent destination does not depend on settings.
         with monitor_stop(directory) as stop:
             def open_store():
                 return open_location(directory, existing, timeout=1)
@@ -77,7 +85,9 @@ def monitor(history, path, shutdown=None, *, login=False):
 
 
 def _monitor(history, path, stop, login):
-    root = checked_root(path)
+    # Register first so the observer can be stopped while waiting for its target.
+    # checked_directory below still validates every component before any scan.
+    root = Path(os.path.abspath(path))
     if root.is_relative_to(history.directory):
         raise ValueError("Выбран служебный каталог.")
 
@@ -90,27 +100,54 @@ def _monitor(history, path, stop, login):
         with history.connection() as db:
             db.execute("UPDATE monitor SET beat=? WHERE id=1", (time.time(),))
 
-    def note(message):
-        retry(stop, "note", history.note, message)
+    def store(stage, operation, *args, reopen_once=False):
+        return retry(stop, stage, operation, *args, recover_storage=True, reopen_once=reopen_once)
 
-    with exclusive(history.directory / "monitor.lock"):
-        retry(stop, "register", register)
-        # Own SQLite writes must not trigger a new directory measurement.
-        signal = None
-        worker = ThreadPoolExecutor(max_workers=1)
-        job = None
+    def note(message):
         try:
-            if not history.directory.is_relative_to(root):
-                signal = ChangeSignal(root)
-            last, next_poll, baseline, volume = -float("inf"), 0, 0, None
-            next_heartbeat = 0
-            scan_after = time.monotonic() + (LOGIN_DELAY if login else 0)
+            store("note", history.note, message)
+        except (sqlite3.DatabaseError, OSError) as exc:
+            if not storage_full(exc):
+                raise
+            # The observer is alive even if SQLite has no room for its note.
+            LOG.warning("note unavailable stage=capacity code=%s", error_code(exc))
+
+    def register_when_writable():
+        while not stop.is_set():
+            try:
+                store("register", register)
+                return
+            except (sqlite3.DatabaseError, OSError) as exc:
+                if not storage_full(exc):
+                    raise
+                log_failure("register", exc)
+                stop.wait(POLL_SECONDS)
+        raise Cancelled()
+
+    with ExitStack() as locks:
+        store("lock", lambda: locks.enter_context(exclusive(history.directory / "monitor.lock")))
+        register_when_writable()
+        worker = ThreadPoolExecutor(max_workers=1)
+        signal, job = None, None
+        volume = None
+        last, next_poll, baseline = -float("inf"), 0, 0
+        next_heartbeat = 0
+        target_delay = 1
+        target_offline = False
+        next_target_log = 0
+        scan_after = time.monotonic() + (LOGIN_DELAY if login else 0)
+        changed = False
+        try:
             if login:
                 note("первый обход через 2 минуты после запуска")
-            changed = False
             LOG.info("monitor started poll=%d interval=%d drop=%d", POLL_SECONDS, FULL_INTERVAL, DROP)
             while not stop.is_set():
-                if retry(stop, "state", history.monitor_state)[2]:
+                state = store("state", history.monitor_state, reopen_once=True)
+                if state is None:
+                    # An interrupted storage operation may have rolled back
+                    # the registration. Do not mistake it for a stop signal.
+                    register_when_writable()
+                elif state[2]:
                     break
                 now = time.monotonic()
                 if job and job.done():
@@ -121,9 +158,14 @@ def _monitor(history, path, stop, login):
                         LOG.info("scan deferred: %s", type(exc).__name__)
                         note("замер отложен")
                         scan_after, last = now + POLL_SECONDS, -float("inf")
-                    except Exception as exc:
+                    except (OSError, sqlite3.DatabaseError, ValueError) as exc:
+                        if isinstance(exc, sqlite3.DatabaseError) and not storage_full(exc):
+                            raise
                         log_failure("background_scan", exc)
-                        note(f"ошибка замера ({type(exc).__name__}), повтор через 5 мин")
+                        if storage_full(exc):
+                            note("хранилище заполнено, повтор при следующем опросе")
+                        else:
+                            note("ошибка замера, повтор через 5 мин")
                         scan_after, last = now + MIN_SCAN_INTERVAL, -float("inf")
                     else:
                         note("снимок готов")
@@ -134,24 +176,57 @@ def _monitor(history, path, stop, login):
                     next_poll = now + POLL_SECONDS
                     try:
                         _, root_info = checked_directory(root)
-                        current = str(root_info.st_dev)
+                        current = (root_info.st_dev, root_info.st_ino)
                         free = space(root)
-                    except (OSError, ValueError) as exc:
-                        log_failure("volume", exc)
-                        note("том недоступен")
+                    except OSError as exc:
+                        if not offline(exc):
+                            raise
+                        if now >= next_target_log:
+                            log_failure("volume", exc)
+                            next_target_log = now + 300
+                        if not target_offline:
+                            note("том недоступен, ожидается подключение")
+                            target_offline = True
+                        if signal:
+                            signal.close()
+                            signal = None
+                        volume, changed = None, False
+                        next_poll = now + target_delay
+                        target_delay = min(target_delay * 2, 60, POLL_SECONDS)
                     else:
                         if current != volume:
-                            last = -float("inf")
+                            if target_offline:
+                                LOG.info("recovered stage=volume")
+                                note("том подключён")
+                                target_offline, next_target_log = False, 0
+                            if signal:
+                                signal.close()
+                            # Own SQLite writes must not trigger folder notifications.
+                            signal = None if history.directory.is_relative_to(root) else ChangeSignal(root)
+                            last, changed = -float("inf"), False
                             volume = current
-                        retry(stop, "sample", history.sample, root, volume, time.time(), free)
+                        target_delay = 1
+                        try:
+                            store("sample", history.sample, root, str(current[0]), time.time(), free)
+                        except (sqlite3.DatabaseError, OSError) as exc:
+                            if not storage_full(exc):
+                                raise
+                            log_failure("sample", exc)
+                            note("хранилище заполнено, повтор при следующем опросе")
+                            # A new snapshot can free space that a sample alone cannot.
                         if job is None and now >= scan_after and due(now, last, baseline, free, changed):
                             last, changed, baseline = now, False, free
                             note("сканирование")
                             job = worker.submit(background_capture, history, root, stop)
                 if now >= next_heartbeat:
-                    retry(stop, "heartbeat", heartbeat)
+                    try:
+                        store("heartbeat", heartbeat)
+                    except (sqlite3.DatabaseError, OSError) as exc:
+                        if not storage_full(exc):
+                            raise
+                        log_failure("heartbeat", exc)
                     next_heartbeat = time.monotonic() + 12
-                stop.wait(3)
+                stop.wait(max(.05, min(3, next_poll - time.monotonic())))
         finally:
             stop.set()
             worker.shutdown(wait=True)
@@ -160,10 +235,11 @@ def _monitor(history, path, stop, login):
             try:
                 with history.connection() as db:
                     db.execute("DELETE FROM monitor WHERE id=1")
-            except sqlite3.OperationalError as exc:
-                if not transient(exc, False):
-                    raise
-                LOG.warning("cleanup skipped stage=unregister code=%s", error_code(exc))
+                    db.execute("DELETE FROM monitor_note WHERE id=1")
+            except (OSError, ValueError, sqlite3.DatabaseError) as exc:
+                # Best effort: offline cleanup cannot reach the original DB.
+                # Never mask the initiating exception (e.g. corruption).
+                LOG.warning("cleanup skipped stage=unregister error=%s code=%s", type(exc).__name__, error_code(exc))
         LOG.info("monitor stopped")
 
 
@@ -182,7 +258,10 @@ def command(root, directory=None):
 
 def start_background(root, directory=None):
     env = dict(os.environ, PYINSTALLER_RESET_ENVIRONMENT="1") if getattr(sys, "frozen", False) else None
-    return subprocess.Popen(command(root, directory), cwd=PROJECT, env=env, stdin=subprocess.DEVNULL,
+    args = command(root, directory)
+    if directory is not None:
+        args.append("--existing-history")
+    return subprocess.Popen(args, cwd=PROJECT, env=env, stdin=subprocess.DEVNULL,
                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
 

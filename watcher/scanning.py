@@ -9,7 +9,7 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from .platform_io import RECALL_ON_OPEN, checked_directory, file_measure, indirect, space
+from .platform_io import ChangedFile, ExcludedDirectory, checked_directory, file_measure, indirect_reason, space
 
 LOG = logging.getLogger("wastewatcher")
 MIB = 1024 ** 2
@@ -136,6 +136,8 @@ def scan(root, private_dir, cancelled=lambda: False, progress=lambda files, fold
             return "нет доступа"
         if isinstance(exc, FileNotFoundError):
             return "исчез во время обхода"
+        if isinstance(exc, ChangedFile):
+            return str(exc)
         return f"ошибка ОС ({getattr(exc, 'winerror', None) or exc.errno or '?'})"
 
     while pending:
@@ -152,11 +154,14 @@ def scan(root, private_dir, cancelled=lambda: False, progress=lambda files, fold
             # replaced by a junction since it was first enumerated.
             try:
                 _, directory_info = checked_directory(directory)
+            except ExcludedDirectory as exc:
+                issue(key, "tree", exc.reason)
+                continue
             except ValueError:
-                issue(key, "tree", "путь стал ссылкой или изменился")
+                issue(key, "tree", "путь изменился во время обхода")
                 continue
             if directory_info.st_dev != volume:
-                issue(key, "tree", "ссылка, другой том или облачный объект")
+                issue(key, "tree", "другой том")
                 continue
             with os.scandir(directory) as entries:
                 for entry in entries:
@@ -182,12 +187,12 @@ def scan(root, private_dir, cancelled=lambda: False, progress=lambda files, fold
                         issue(child, "tree", failure(exc))
                         issue(key, "files", failure(exc))
                         continue
-                    if indirect(info):
-                        recall = getattr(info, "st_file_attributes", 0) & RECALL_ON_OPEN
+                    exclusion = indirect_reason(info)
+                    if exclusion:
                         if stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode):
-                            issue(child, "tree", "загрузка при открытии" if recall else "ссылка или облачный каталог")
+                            issue(child, "tree", exclusion)
                         else:
-                            issue(key, "files", "загрузка при открытии" if recall else "ссылка или облачный файл")
+                            issue(key, "files", exclusion)
                         continue
                     if stat.S_ISDIR(info.st_mode):
                         pending.append((path, child))

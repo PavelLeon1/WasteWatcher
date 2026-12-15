@@ -290,7 +290,7 @@ history.capture(sys.argv[2])
     def test_retention(self):
         snap = self.capture()
         now = time.time()
-        older_day = (int(now // 86400) - 4) * 86400 + 3600
+        older_day = time.mktime((*time.localtime(now - 4 * 86400)[:3], 12, 0, 0, 0, 0, -1))
         for at in (now - 40 * 86400, older_day - 1, older_day):
             snap.finished = at
             self.db.save(snap)

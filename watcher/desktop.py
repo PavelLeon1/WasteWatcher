@@ -1,6 +1,7 @@
 from bisect import bisect_left
 import os
 import queue
+import sqlite3
 import threading
 import time
 import tkinter as tk
@@ -17,8 +18,10 @@ from .monitor import set_startup, start_background, startup_commands, startup_va
 from .platform_io import checked_root, monitor_running, signal_monitor
 from .recovery import log_failure
 from .scanning import Cancelled, LinkCoverage, subtree_sizes
-from .views import (LAST_TWO, bounds, chart_points, child_index, file_differences, file_kind,
-                    folder_changes, link_notice, observation_summary, signed, size, skip_group, stamp, tiles)
+from .views import (LAST_HOUR, LAST_TWO, YESTERDAY, bounds, chart_points, child_index, comparison_index,
+                    comparison_note, file_differences, file_kind, folder_changes, history_usage_summary,
+                    link_notice, observation_status, observation_summary, observer_fresh, signed, size,
+                    skip_group, stamp, tiles)
 
 COLORS = ["#2e5488", "#2c67a2", "#35567a", "#385b9b", "#366287", "#475b84"]
 MAP_MODES = ("Занято сейчас", "Прирост", "Уменьшение")
@@ -252,7 +255,7 @@ class Window:
         periodbar = row_frame(page)
         ttk.Label(periodbar, text="Период", foreground=MUTED).pack(side="left", padx=(0, 8))
         self.period = tk.StringVar(value="Сегодня")
-        periods = ["Сегодня", "Последний час", LAST_TWO, "7 дней", "30 дней", "Свой период"]
+        periods = ["Сегодня", YESTERDAY, LAST_HOUR, LAST_TWO, "7 дней", "30 дней", "Свой период"]
         if os.name == "nt":
             periods.insert(1, "С запуска Windows")
         self.period_box = ttk.Combobox(periodbar, width=23, state="readonly", textvariable=self.period, values=periods)
@@ -289,6 +292,26 @@ class Window:
         self.change_nav_layout = flow(self.change_label.master, self.change_label.master.winfo_children())
         self.change_rows = table(hist, [("Папка", 340), ("Было", 110), ("Стало", 110), ("Изменение", 120)])
         self.change_rows.bind("<Double-1>", self.enter_change)
+        storage = ttk.Frame(hist, style="Surface.TFrame", padding=(10, 7))
+        storage.pack(fill="x", pady=(8, 0))
+        title = ttk.Label(storage, text="Хранилище истории   ·   Сбалансированный профиль",
+                          style="Surface.TLabel", foreground=INK, font=("Segoe UI", 10, "bold"))
+        title.pack(anchor="w")
+        self.usage_label = ttk.Label(storage, style="Surface.TLabel")
+        self.usage_label.pack(anchor="w")
+        ttk.Style(window).configure("History.Horizontal.TProgressbar", background=ACCENT, troughcolor=BG,
+                                    lightcolor=ACCENT, darkcolor=ACCENT, bordercolor=BG, thickness=px(window, 7))
+        self.usage_bar = ttk.Progressbar(storage, style="History.Horizontal.TProgressbar")
+        self.usage_bar.pack(fill="x", pady=4)
+        self.usage_area = ttk.Label(storage, style="Surface.TLabel")
+        self.usage_area.pack(anchor="w")
+        policy = ttk.Label(storage, style="Surface.TLabel",
+                           text="Если хватает места: до 6 ч все снимки, затем по часам до 48 ч и по дням до 30 суток.")
+        policy.pack(anchor="w")
+        def wrap_usage(event):
+            for label in (title, self.usage_label, self.usage_area, policy):
+                label.configure(wraplength=max(80, event.width - px(storage, 30)))
+        storage.bind("<Configure>", wrap_usage)
         modes = row_frame(current)
         self.map_mode = tk.StringVar(value=MAP_MODES[0])
         self.mode_buttons = []
@@ -394,8 +417,7 @@ class Window:
         if monitor_running(self.db.directory) or (self.starting_monitor is not None and self.starting_monitor.poll() is None):
             messagebox.showinfo("Хранилище", "Дождитесь запуска фонового наблюдения и остановите его.", parent=self.win)
             return
-        state = self.db.monitor_state()
-        if state and time.time() - state[1] < 30:
+        if os.name != "nt" and observer_fresh(self.db.monitor_state(), time.time()):
             messagebox.showinfo("Хранилище", f"Текущая папка: {self.db.directory}\n\nДля смены хранилища сначала остановите фон.", parent=self.win)
             return
         from .storage_dialog import select_history
@@ -404,13 +426,19 @@ class Window:
             self.next_history = chosen
             self.close()
 
+    def show_usage(self, total, area="", percent=0):
+        self.usage_label.configure(text=total)
+        self.usage_area.configure(text=area)
+        self.usage_bar.configure(value=percent)
+
     def source_changed(self):
+        self.show_usage("Чтение хранилища…")
         self.source_label.configure(text=f"Область наблюдения   {self.root}")
         self.arrange_controls()
         self.map_path = self.change_path = "."
         self.file_scope = "."
-        if os.name == "nt":
-            self.login.set(startup_value() in startup_commands(self.root, self.startup_directory))
+        self.indicator.configure(text="Проверка фонового наблюдения…")
+        self.login.set(self.registration(self.root) == "selected")
         self.invalidate()
 
     def choose(self):
@@ -445,6 +473,7 @@ class Window:
         self.revision += 1
         self.cache_key = None
         self.chart_key = None
+        self.usage_at = 0
         self.refresh_at = 0
 
     def capture(self):
@@ -465,38 +494,75 @@ class Window:
     def watch(self):
         try:
             requested = signal_monitor(self.db.directory)
-            state = None if requested else self.db.monitor_state()
             if requested:
                 self.indicator.configure(text="Наблюдение останавливается")
-                self.refresh_at = 0
-            elif state and time.time() - state[1] < 30:
+            elif os.name == "nt" and monitor_running(self.db.directory):
+                raise OSError("Не удалось остановить фоновый процесс. Повторите попытку.")
+            elif os.name != "nt" and observer_fresh(self.db.monitor_state(), time.time()):
                 self.db.stop_monitor()
             else:
                 if self.starting_monitor is not None and self.starting_monitor.poll() is None:
                     return
                 self.starting_monitor = start_background(self.root, self.db.directory)
+            self.refresh_at = 0
             self.watch_button.configure(state="disabled")
             self.button_timer = self.win.after(1500, lambda: self.watch_button.configure(state="normal"))
-        except (OSError, ValueError) as exc:
+        except (OSError, ValueError, sqlite3.Error) as exc:
             messagebox.showerror("Фоновое наблюдение", str(exc))
+
+    def registration(self, root):
+        if os.name != "nt":
+            return "off"
+        try:
+            value = startup_value()
+            if value in startup_commands(root, self.startup_directory):
+                return "selected"
+            return "other" if value else "off"
+        except (OSError, ValueError) as exc:
+            log_failure("startup_registration", exc)
+            return "unknown"
 
     def toggle_login(self):
         try:
             set_startup(self.root, self.login.get(), self.startup_directory)
         except (OSError, ValueError) as exc:
             messagebox.showerror("Автозапуск", str(exc))
-            self.login.set(startup_value() in startup_commands(self.root, self.startup_directory))
+        self.login.set(self.registration(self.root) == "selected")
+        self.invalidate()
 
     def request(self):
-        first, end = bounds(*self.period_settings)
-        boot = first if self.period_settings[0] == "С запуска Windows" else None
-        last_two = self.period_settings[0] == LAST_TWO
+        at = time.time()
+        first, end = bounds(*self.period_settings, at=at)
+        period = self.period_settings[0]
+        boot = first if period == "С запуска Windows" else None
         root, revision, previous, chart_key = self.root, self.revision, self.cache_key, self.chart_key
+        usage_due = time.monotonic() >= self.usage_at
         def read():
+            registration = self.registration(root)
+            try:
+                state = self.db.monitor_state()
+            except (sqlite3.Error, OSError, ValueError) as exc:
+                log_failure("observer_state", exc)
+                state = None
+            try:
+                return read_history(state, registration)
+            except OSError as exc:
+                log_failure("refresh_volume", exc)
+                message = "Не удалось прочитать выбранную область или хранилище. Проверьте подключение и доступ."
+            except (sqlite3.Error, ValueError) as exc:
+                log_failure("refresh_history", exc)
+                message = "Не удалось прочитать историю. Программа повторит попытку."
+            update = (None, None, {}, {}, {}, {}, {}, {}, [])
+            chart = ([], set(), message)
+            usage = ("Статистика хранилища временно недоступна",)
+            return revision, None, None, chart, update, state, usage, (registration, None, None, message)
+
+        def read_history(state, registration):
+            self.db.maintain()
             volume = str(root.stat().st_dev)
-            index = self.db.index(root, volume, first, end, last_two=last_two)
+            index, earlier = comparison_index(self.db, root, volume, period, first, end)
             interval = (first, end)
-            if last_two:
+            if period == LAST_TWO:
                 interval = (index[0][1], index[-1][1]) if index else None
             edges = self.db.timeline_edges(root, volume, *interval) if interval else ()
             chart = None
@@ -504,46 +570,76 @@ class Window:
                 points = self.db.timeline(root, volume, *interval) if interval else []
                 gaps, summary = observation_summary(points, boot)
                 chart = (chart_points(points), gaps, summary)
-            key = (index[0], index[-1]) if index else ()
+            def load_snapshot(entry):
+                snap = self.db.load(entry[0])
+                # Another writer can prune the row between index and load. A
+                # reused SQLite identifier must never borrow another area's data.
+                if (snap.finished != entry[1] or snap.volume != volume
+                        or os.path.normcase(snap.root) != os.path.normcase(str(root))):
+                    raise ValueError("Снимок изменился во время чтения.")
+                return snap
+
+            key = (index[0], index[-1], earlier) if index else ()
             update = None
             if key != previous:
-                latest = self.db.load(index[-1][0]) if index else None
-                earliest = self.db.load(index[0][0]) if len(index) > 1 else None
+                latest = load_snapshot(index[-1]) if index else None
+                earliest = load_snapshot(index[0]) if len(index) > 1 else None
                 coverage = LinkCoverage()
                 changes, direct, movement = folder_changes(earliest, latest, coverage=coverage) if earliest else ({},{},{})
                 sizes = subtree_sizes(latest) if latest else {}
-                baseline = (earliest.finished, earliest.free, link_notice(coverage)) if earliest else None
+                baseline = (earliest.finished, earliest.free, link_notice(coverage), earlier) if earliest else None
                 files = file_differences(earliest, latest) if earliest else []
                 # Tk needs the index and displayed details, not 100k+ per-directory stat lists.
                 display = replace(latest, folders={}, recent=[], single_index=None, hard_links=[]) if latest else None
                 update = (display, baseline, sizes, child_index(sizes), changes, direct, movement, child_index(movement), files)
-            return revision, key, edges, chart, update, self.db.monitor_state()
+            # Other areas can change the total without changing this period's endpoints.
+            usage = None
+            if usage_due or update is not None:
+                try:
+                    usage = history_usage_summary(self.db.usage(root, volume))
+                except (sqlite3.Error, OSError, ValueError, OverflowError) as exc:
+                    log_failure("history_usage", exc)
+                    usage = ("Статистика хранилища временно недоступна",)
+            # Successful observations are independent of the displayed period. These
+            # timestamps include manual scans; neither implies the background started.
+            now_edges = self.db.timeline_edges(root, volume, 0, at)
+            latest_sample = now_edges[-1][0] if now_edges[-1] else None
+            latest_index = self.db.index(root, volume, 0, at, last_two=True)
+            latest_snapshot = latest_index[-1][1] if latest_index else None
+            return revision, key, edges, chart, update, state, usage, (registration, latest_sample, latest_snapshot, None)
         self.fetch_job = self.jobs.submit(read)
 
     def accept(self, payload):
-        revision, key, edges, chart, update, state = payload
+        revision, key, edges, chart, update, state, usage, observation = payload
         if revision != self.revision:
             return
-        fresh = state and time.time() - state[1] < 30
-        active = fresh or monitor_running(self.db.directory)
+        registration, latest_sample, latest_snapshot, read_error = observation
+        exit_code = self.starting_monitor.poll() if self.starting_monitor is not None else 0
+        starting = exit_code is None
+        start_failed = exit_code not in (0, None)
+        selected = state is not None and os.path.normcase(state[0]) == os.path.normcase(str(self.root))
+        windows = os.name == "nt"
+        active, indicator = observation_status(
+            windows=windows, running=windows and monitor_running(self.db.directory),
+            state=state, selected=selected, registration=registration, at=time.time(), starting=starting,
+            latest_sample=latest_sample, latest_snapshot=latest_snapshot, read_error=read_error)
+        if start_failed and not active:
+            indicator += "\nНе удалось запустить фон. Проверьте папку истории и журнал запуска (F1)."
         if active:
             self.starting_monitor = None
+        if windows:
+            self.login.set(registration == "selected")
         self.watch_button.configure(text="Остановить фон" if active else "Наблюдать в фоне")
         self.arrange_controls()
-        if active and not fresh:
-            indicator = "Фоновый процесс запущен. Ожидается обновление состояния в базе."
-        elif active:
-            indicator = "Наблюдение останавливается" if state[2] else f"Наблюдение · {state[0]} · {state[3]}"
-        elif self.login.get():
-            indicator = "Сейчас фон выключен. Наблюдение начнётся при следующем входе в Windows."
-        else:
-            indicator = "Фоновое наблюдение выключено"
         self.indicator.configure(text=indicator)
         if chart is not None:
             self.chart_key = edges
             self.samples, self.gaps, summary = chart
             self.observed_period.configure(text=summary)
             self.plot()
+        if usage is not None:
+            self.show_usage(*usage)
+            self.usage_at = time.monotonic() + 60
         if update is None:
             return
         self.cache_key = key
@@ -561,17 +657,20 @@ class Window:
         if latest:
             self.metric.configure(text=f"Свободно на момент снимка   {size(latest.free)}")
             self.detail.configure(text=f"Первый замер в периоде · {stamp(latest.finished)}. Следующий снимок позволит сравнить папки.")
-        if not first and self.period_settings[0] == "Последний час":
+        if not first and self.period_settings[0] == LAST_HOUR:
             detail = f"Один снимок в {stamp(latest.finished)}." if latest else "За час нет завершённых снимков."
             self.detail.configure(text=f"{detail} Для сравнения за более длинный интервал выберите «{LAST_TWO}».")
         if first:
             change = first[1] - latest.free
             explained = sum(new - old for old, new in self.direct.values())
             self.metric.configure(text=f"Изменение занятого места на томе   {signed(change)}")
-            self.detail.configure(text=f"{stamp(first[0])} — {stamp(latest.finished)}   ·   "
+            self.detail.configure(text=comparison_note(first[0], latest.finished, first[3]) + "\n"
                                   f"В сопоставимых папках {signed(explained)}   ·   "
                                   f"Остальная разница по тому {signed(change - explained)}"
                                   + ("\n" + first[2] if first[2] else ""))
+        if read_error:
+            self.metric.configure(text="Снимки временно недоступны")
+            self.detail.configure(text=read_error)
         self.map_page()
         self.change_page()
         self.big_path.set("")
@@ -617,6 +716,8 @@ class Window:
                 self.refresh_at = time.monotonic() + 5
                 self.request()
         except Exception as exc:
+            self.show_usage("Статистика хранилища временно недоступна")
+            self.usage_at = 0
             self.status.configure(text=f"Ошибка чтения истории: {exc}")
             self.refresh_at = time.monotonic() + 5
             log_failure("refresh", exc)
