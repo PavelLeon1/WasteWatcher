@@ -1,11 +1,17 @@
 """Presentation helpers shared by the chart, period comparison and folder map."""
+import time
 from datetime import datetime, timedelta
 from itertools import pairwise
+from math import nextafter
 from pathlib import PureWindowsPath
 
+from .platform_io import INDIRECT_REASONS
 from .scanning import ancestors, comparable_folders
 
 LAST_TWO = "Два последних снимка"
+LAST_HOUR = "Последний час"
+YESTERDAY = "Вчера"
+HOUR = 3600
 
 
 def file_kind(root, path):
@@ -32,9 +38,10 @@ def file_kind(root, path):
 def skip_group(reason):
     if reason == "нет доступа":
         return "Нет доступа"
-    if reason.startswith("ссылка") or reason in ("данные WasteWatcher", "загрузка при открытии"):
+    if (reason in INDIRECT_REASONS or reason.startswith("ссылка")
+            or reason in ("данные WasteWatcher", "загрузка при открытии", "другой том")):
         return "Исключено из обхода"
-    if "изменил" in reason or "исчез" in reason:
+    if "изменил" in reason or "исчез" in reason or reason == "не каталог":
         return "Ссылка или смена пути"
     return "Ошибка чтения"
 
@@ -113,6 +120,16 @@ def stamp(value):
     return datetime.fromtimestamp(value).strftime("%d.%m %H:%M")
 
 
+def duration(value, *, seconds=False):
+    mins, secs = divmod(int(value), 60)
+    days, rest = divmod(mins, 24 * 60)
+    hours, mins = divmod(rest, 60)
+    units = [(days, "дн."), (hours, "ч"), (mins, "мин")]
+    if seconds:
+        units.append((secs, "с"))
+    return " ".join(f"{n} {unit}" for n, unit in units if n) or ("<1 с" if seconds else "<1 мин")
+
+
 def history_usage_summary(usage):
     """Global compressed bytes, but only the selected area's actual time span."""
     percent = 100 * usage.used_bytes / usage.budget_bytes
@@ -128,24 +145,20 @@ def history_usage_summary(usage):
     if usage.area_count == 1:
         area = f"В выбранной области один снимок: {stamp(usage.oldest)}"
     elif usage.area_count > 1:
-        minutes = int((usage.newest - usage.oldest) // 60)
-        days, rest = divmod(minutes, 24 * 60)
-        hours, mins = divmod(rest, 60)
-        length = " ".join(f"{n} {unit}" for n, unit in ((days, "дн."), (hours, "ч"), (mins, "мин")) if n)
-        area = (f"Снимков в области: {usage.area_count}   ·   Доступная история: {length or '<1 мин'}"
+        area = (f"Снимков в области: {usage.area_count}   ·   Доступная история: {duration(usage.newest - usage.oldest)}"
                 f" ({stamp(usage.oldest)} – {stamp(usage.newest)})")
     return total, area, min(100, percent)
 
 
-def bounds(period, start="", end=""):
-    now = datetime.now()
+def bounds(period, start="", end="", *, at=None):
+    at = time.time() if at is None else at
+    now = datetime.fromtimestamp(at)
     if period == LAST_TWO:
         # Candidate range. The history query supplies the actual boundaries.
-        return 0, now.timestamp()
+        return 0, at
     if period == "С запуска Windows":
         from .platform_io import tick_count
-        end = now.timestamp()
-        return end - tick_count() / 1000, end
+        return at - tick_count() / 1000, at
     if period == "Свой период":
         start, end = start.strip(), end.strip()
         first = datetime.strptime(start, "%Y-%m-%d %H:%M" if " " in start else "%Y-%m-%d")
@@ -155,11 +168,98 @@ def bounds(period, start="", end=""):
             last = datetime.strptime(end, "%Y-%m-%d") + timedelta(days=1)
         if first >= last:
             raise ValueError("Начало периода должно быть раньше его конца.")
-        return first.timestamp(), last.timestamp() - 0.000001
-    if period == "Последний час":
-        return (now - timedelta(hours=1)).timestamp(), now.timestamp()
+        return first.timestamp(), nextafter(last.timestamp(), -float("inf"))
+    if period == LAST_HOUR:
+        return at - HOUR, at
+    midnight = now.replace(hour=0, minute=0, second=0, microsecond=0, fold=0)
+    if period == YESTERDAY:
+        return (midnight - timedelta(days=1)).timestamp(), nextafter(midnight.timestamp(), -float("inf"))
     days = {"Сегодня": 1, "7 дней": 7, "30 дней": 30}[period]
-    return (now - timedelta(days=days - 1)).replace(hour=0, minute=0, second=0, microsecond=0).timestamp(), now.timestamp()
+    return (midnight - timedelta(days=days - 1)).timestamp(), at
+
+
+def comparison_index(history, root, volume, period, first, end):
+    index = history.index(root, volume, first, end, last_two=period == LAST_TWO)
+    if period != LAST_HOUR or len(index) != 1:
+        return index, False
+    # A recent, earlier snapshot can bridge the normal ~67-minute scan cadence,
+    # but a long outage must not look like a recent comparison.
+    earliest = index[-1][1] - 2 * HOUR
+    if earliest < first:
+        before = history.index(root, volume, earliest, nextafter(first, -float("inf")), last_two=True)
+        if before:
+            return [before[-1], index[-1]], True
+    return index, False
+
+
+def comparison_note(first, last, earlier):
+    a, b = (datetime.fromtimestamp(t).astimezone() for t in (first, last))
+    fmt = "%d.%m %H:%M:%S" + (" %z" if a.utcoffset() != b.utcoffset() else "")
+    note = f"{a.strftime(fmt)} — {b.strftime(fmt)} ({duration(last - first, seconds=True)})"
+    if earlier:
+        note += ". Начальный снимок раньше границы часа: это разница за интервал между снимками, а не итог за час."
+    return note
+
+
+OBSERVER_NOTES = {
+    "первый обход через 2 минуты после запуска": "первый обход с задержкой в 2 минуты после запуска",
+    "замер отложен": "замер отложен",
+    "сканирование": "идёт обход папок",
+    "снимок готов": "снимок сохранён",
+    "том недоступен": "том недоступен",
+    "том недоступен, ожидается подключение": "том недоступен, ожидается подключение",
+    "том подключён": "том снова доступен",
+    "хранилище заполнено, повтор при следующем опросе": "хранилище заполнено, повтор при следующем опросе",
+    "ошибка замера, повтор через 5 мин": "ошибка замера, повтор через 5 мин",
+}
+
+
+def observer_fresh(state, at):
+    return bool(state and 0 <= at - state[1] < 30)
+
+
+def observation_status(*, windows, running, state, selected, registration, at,
+                       latest_sample=None, latest_snapshot=None, starting=False, read_error=False):
+    fresh = observer_fresh(state, at)
+    active = running if windows else fresh
+    if active and not fresh:
+        headline = "Фоновый процесс запущен, но нет свежего отклика из базы. Проверьте доступность хранилища."
+    elif active:
+        if state[2]:
+            headline = "Наблюдение останавливается."
+        else:
+            headline = f"Наблюдение · {state[0]}"
+            note = state[3]
+            summary = OBSERVER_NOTES.get(note)
+            if not summary and note.startswith("ошибка замера ("):
+                summary = "ошибка замера, запланирован повтор"
+            headline += f" · {summary}." if summary else "."
+    elif starting:
+        headline = "Запуск фонового процесса…"
+    else:
+        headline = "Фоновое наблюдение не запущено."
+    lines = [headline]
+    if windows:
+        if registration == "selected":
+            line = "Автозапуск зарегистрирован для выбранной области."
+            if not active and not starting:
+                line += " Это не подтверждает запуск. Для проверки запустите фон вручную или см. журнал запуска (F1)."
+        elif registration == "other":
+            line = "Автозапуск зарегистрирован для другой папки или копии WasteWatcher."
+        elif registration == "unknown":
+            line = "Не удалось проверить регистрацию автозапуска."
+        else:
+            line = "Автозапуск не зарегистрирован."
+        lines.append(line)
+    if read_error:
+        lines.append("Последние замер и снимок выбранной области не удалось прочитать.")
+    else:
+        sample = stamp(latest_sample) if latest_sample is not None else "нет"
+        snapshot = stamp(latest_snapshot) if latest_snapshot is not None else "нет"
+        if latest_sample is not None and active and fresh and selected and at - latest_sample > 180:
+            sample += f" ({duration(at - latest_sample)} назад)"
+        lines.append(f"Выбранная область · последний замер места: {sample} · последний снимок: {snapshot}.")
+    return active, "\n".join(lines)
 
 
 def change_tree(rows):

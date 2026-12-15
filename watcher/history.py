@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .platform_io import checked_directory, checked_root, indirect, signal_monitor
-from .recovery import retry, transient
+from .recovery import StorageOffline, retry, storage_full, transient
 from .retention import HOUR, LIFETIME, Record, prune_ids
 from .scanning import MIB, Cancelled, Snapshot, scan
 
@@ -23,6 +23,7 @@ APP_ID = 0x57535431
 LOG = logging.getLogger("wastewatcher")
 SNAPSHOT_BUDGET = 384 * MIB
 DATABASE_LIMIT = 512 * MIB
+CAPACITY_HEADROOM = 8 * MIB
 
 
 @dataclass(frozen=True)
@@ -34,6 +35,10 @@ class HistoryUsage:
     area_count: int
     oldest: float | None
     newest: float | None
+
+
+class _PagePressure(Exception):
+    """Internal rollback signal for an INSERT at the SQLite page limit."""
 
 
 class Busy(Exception):
@@ -69,6 +74,7 @@ def prepare(directory, *, existing=False):
     # Include SQLite sidecars and all rotation destinations.
     for item in directory.iterdir():
         safe_file(item)
+    return created
 
 
 def setup_log(directory, role, verbose=False):
@@ -110,11 +116,12 @@ class History:
         self._next_thinning = 0
         self._next_maintenance = 0
         self.directory = Path(directory)
-        prepare(self.directory, existing=existing)
+        created = prepare(self.directory, existing=existing)
         info = self.directory.lstat()
         self.identity = (info.st_dev, info.st_ino)
         self.path = self.directory / "history.sqlite3"
-        with self.connection() as db:
+        self._file_identity = None
+        with self.connection(create=created) as db:
             app_id = db.execute("PRAGMA application_id").fetchone()[0]
             if app_id != APP_ID:
                 if app_id or db.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone():
@@ -133,19 +140,42 @@ class History:
                 CREATE TABLE IF NOT EXISTS monitor_note(id INTEGER PRIMARY KEY CHECK(id=1), note TEXT);
             """)
 
-    @contextlib.contextmanager
-    def connection(self):
+        info = self.path.lstat()
+        self._file_identity = (info.st_dev, info.st_ino)
+
+    def _checked_storage(self, *, create=False):
         _, info = checked_directory(self.directory)
         if (info.st_dev, info.st_ino) != self.identity:
-            raise ValueError("Каталог данных изменился. Требуется повторный запуск.")
+            raise StorageOffline("Исходный каталог истории недоступен.")
         for suffix in ("", "-journal", "-wal", "-shm"):
             safe_file(Path(str(self.path) + suffix))
-        db = sqlite3.connect(self.path, timeout=self.timeout)
+        if not create:
+            info = self.path.lstat()
+            if self._file_identity is not None and (info.st_dev, info.st_ino) != self._file_identity:
+                raise StorageOffline("Исходный файл истории недоступен.")
+
+    @contextlib.contextmanager
+    def connection(self, *, create=False):
+        self._checked_storage(create=create)
         try:
+            if create:
+                db = sqlite3.connect(self.path, timeout=self.timeout)
+            else:
+                uri = self.path.absolute().as_uri() + "?mode=rw"
+                db = sqlite3.connect(uri, uri=True, timeout=self.timeout)
+        except sqlite3.DatabaseError:
+            # Translate confirmed disappearance, not unrelated I/O or corruption.
+            self._checked_storage(create=create)
+            raise
+        try:
+            self._checked_storage(create=create)
             page_size = db.execute("PRAGMA page_size").fetchone()[0]
             db.execute(f"PRAGMA max_page_count={DATABASE_LIMIT // page_size}")
             with db:
                 yield db
+        except sqlite3.DatabaseError:
+            self._checked_storage(create=create)
+            raise
         finally:
             db.close()
 
@@ -174,6 +204,38 @@ class History:
         remove = prune_ids(rows, now, SNAPSHOT_BUDGET, incoming.key if incoming else None)
         db.executemany("DELETE FROM snaps WHERE id=?", ((key,) for key in remove))
 
+    @staticmethod
+    def _available_pages(db, limit):
+        used = db.execute("PRAGMA page_count").fetchone()[0]
+        reusable = db.execute("PRAGMA freelist_count").fetchone()[0]
+        return max(0, limit - used) + reusable
+
+    @classmethod
+    def _reserve(cls, db, now, limit, page_size, wanted, *, incoming=None, elective=False, keep_pairs=True):
+        """Recover real SQLite pages in eviction order, never graph samples.
+
+        A soft reserve must not cost daily anchors or the last comparison
+        pair. Only a failed write near max_page_count warrants a harder trim.
+        No changes are committed separately from the triggering measurement.
+        """
+        available = cls._available_pages(db, limit)
+        if available >= wanted:
+            return
+        rows = [Record(*row) for row in db.execute("SELECT id,target,volume,at,length(body) FROM snaps")]
+        if incoming is not None and not elective:
+            rows.append(incoming)
+        sizes = {row.key: row.size for row in rows}
+        victims = prune_ids(rows, now, 0, incoming.key if incoming else None,
+                            preserve_daily=elective, preserve_pairs=keep_pairs)
+        for key in victims:
+            if elective and sizes[key] > 2 * (wanted - available) * page_size:
+                # Do not discard a large snapshot just for a small reserve.
+                continue
+            db.execute("DELETE FROM snaps WHERE id=?", (key,))
+            available = cls._available_pages(db, limit)
+            if available >= wanted:
+                break
+
     def maintain(self):
         """Called by the desktop reader, including when observation is off."""
         clock = time.monotonic()
@@ -190,19 +252,65 @@ class History:
     def sample(self, root, volume, at, free):
         self._poll(at, (os.path.normcase(str(root)), volume, at, free))
 
-    def _poll(self, at, sample=None):
-        thin = at >= self._next_thinning
-        with self.connection() as db:
-            if sample is None:
-                db.execute("PRAGMA busy_timeout=0")  # Never queue idle cleanup behind another writer.
-            self._expire(db, at)
-            # If scans stall, thin hourly. Normal minute polls need no full pass.
-            if thin:
-                self._thin(db, at)
-            if sample is not None:
-                db.execute("INSERT INTO samples VALUES(?,?,?,?)", sample)
+    def _poll(self, at, sample=None, body=None):
+        thin = body is not None or at >= self._next_thinning
+        # SQLITE_FULL may undo the whole transaction. Re-plan under a fresh
+        # lock. First try with comparison pairs protected; only relax that
+        # constraint for a snapshot that cannot otherwise be saved.
+        reclaim = 0
+        for attempt in range(3):
+            try:
+                with self.connection() as db:
+                    if sample is None:
+                        db.execute("PRAGMA busy_timeout=0")  # Defer cleanup behind another writer.
+                    db.execute("BEGIN IMMEDIATE")
+                    incoming = None
+                    if body is not None:
+                        key = db.execute("SELECT COALESCE(MAX(id), 0) + 1 FROM snaps").fetchone()[0]
+                        incoming = Record(key, sample[0], sample[1], at, len(body))
+                    self._expire(db, at)
+                    if thin:
+                        self._thin(db, at, incoming)
+                    if sample is not None:
+                        self._insert(db, sample, incoming, body, attempt, reclaim)
+                break
+            except _PagePressure as exc:
+                reclaim = exc.args[0]
+                LOG.warning("history page quota tight; retrying with reduced detail attempt=%d", attempt+1)
         if thin:
             self._next_thinning = at + HOUR
+
+    def _insert(self, db, sample, incoming, body, attempt, reclaim):
+        target, volume, at, _ = sample
+        page_size = db.execute("PRAGMA page_size").fetchone()[0]
+        limit = db.execute("PRAGMA max_page_count").fetchone()[0]
+        # Scope text occurs in each row and its time index. Reserve extra
+        # margin for B-tree splits ONLY when classifying a likely quota hit.
+        payload = page_size - 4  # overflow pages include a next-page pointer
+        scope = len(target.encode()) + len(volume.encode())
+        sizes = [scope, scope]
+        if incoming is not None:
+            sizes.extend([scope, scope + len(body)])
+        overflow = sum(size // payload for size in sizes)
+        bound = overflow + 4 * len(sizes)
+        if reclaim:
+            self._reserve(db, at, limit, page_size, reclaim, incoming=incoming,
+                          keep_pairs=attempt == 1 or incoming is None)
+        free = self._available_pages(db, limit)
+        try:
+            db.execute("INSERT INTO samples VALUES(?,?,?,?)", sample)
+            if incoming is not None:
+                db.execute("INSERT INTO snaps(id,target,volume,at,body) VALUES(?,?,?,?,?)",
+                           (incoming.key, target, volume, at, body))
+        except sqlite3.DatabaseError as exc:
+            # Do not retry arbitrary disk, integrity or COMMIT errors.
+            if attempt >= 2 or free > bound or not storage_full(exc):
+                raise
+            raise _PagePressure(max(free + 1, overflow)) from exc
+
+        reserve = min(CAPACITY_HEADROOM // page_size, limit // 64)
+        if free < bound + reserve:
+            self._reserve(db, at, limit, page_size, reserve, incoming=incoming, elective=True)
 
     def timeline(self, root, volume, start, end):
         with self.connection() as db:
@@ -228,16 +336,7 @@ class History:
         now = snap.finished
         if len(body) > SNAPSHOT_BUDGET:
             raise ValueError(f"Снимок превышает локальный лимит истории {SNAPSHOT_BUDGET // MIB} МиБ.")
-        with self.connection() as db:
-            self._expire(db, now)
-            # Reuse freed pages before inserting a possibly large BLOB. All
-            # deletions roll back if either the snapshot or its sample fails.
-            key = db.execute("SELECT COALESCE(MAX(id), 0) + 1 FROM snaps").fetchone()[0]
-            self._thin(db, now, Record(key, target, snap.volume, now, len(body)))
-            db.execute("INSERT INTO snaps(id,target,volume,at,body) VALUES(?,?,?,?,?)",
-                       (key, target, snap.volume, now, body))
-            db.execute("INSERT INTO samples VALUES(?,?,?,?)", (target, snap.volume, now, snap.free))
-        self._next_thinning = now + HOUR
+        self._poll(now, (target, snap.volume, now, snap.free), body)
 
     def index(self, root, volume, start=0, end=float("inf"), *, last_two=False):
         order = "at DESC,id DESC LIMIT 2" if last_two else "at,id"

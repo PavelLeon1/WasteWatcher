@@ -8,7 +8,7 @@ from unittest.mock import patch
 from watcher.desktop import Window, fill, render_page
 from watcher.history import History, PROJECT
 from watcher.scanning import Snapshot
-from watcher.views import LAST_TWO
+from watcher.views import LAST_HOUR, LAST_TWO, YESTERDAY
 
 
 class MapAndPeriodTest(unittest.TestCase):
@@ -72,6 +72,7 @@ class MapAndPeriodTest(unittest.TestCase):
     def test_last_two_uses_matching_snapshots_and_graph_interval(self):
         ui = self.ui
         now = time.time()
+        self.assertIn(YESTERDAY, ui.period_box.cget("values"))
         volume = str(self.root.stat().st_dev)
 
         def select(period):
@@ -102,12 +103,15 @@ class MapAndPeriodTest(unittest.TestCase):
         save(now-20, 200, drive="other-volume")
         save(now-10, 300, target=self.root / "other-folder")
         self.db.sample(self.root, volume, now-5, 920)
-        select("Последний час")
-        self.assertFalse(ui.has_pair)
+        select(LAST_HOUR)
+        self.assertTrue(ui.has_pair)
+        self.assertEqual(ui.direct["."], (30, 70))
         self.assertIn("всего: 5", ui.usage_label.cget("text"))
         self.assertIn("в области: 3", ui.usage_area.cget("text"))
         self.assertGreater(float(ui.usage_bar.cget("value")), 0)
-        self.assertIn(LAST_TWO, ui.detail.cget("text"))
+        self.assertIn("1 ч 7 мин", ui.detail.cget("text"))
+        self.assertIn("не итог за час", ui.detail.cget("text"))
+        self.assertEqual(ui.samples[0], (now-1000, 955))
         self.assertEqual(ui.samples[-1], (now-5, 920))
         select(LAST_TWO)
         self.assertTrue(ui.has_pair)

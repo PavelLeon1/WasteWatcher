@@ -54,6 +54,8 @@ class UsageRefreshTest(unittest.TestCase):
         ui.root = base / "drive"
         ui.root.mkdir()
         ui.db = History(base / "state")
+        ui.starting_monitor = ui.startup_directory = None
+        ui.registration = Mock(return_value="off")
         ui.jobs = ThreadPoolExecutor(max_workers=1)
         self.addCleanup(ui.jobs.shutdown, wait=True)
         # Keep the selected period empty with both chart and snapshot caches warm.

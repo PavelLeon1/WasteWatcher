@@ -11,22 +11,74 @@ from pathlib import Path
 
 # RECALL_ON_OPEN has the same value as EA in non-enumeration metadata.
 RECALL_ON_OPEN = 0x40000
-INDIRECT_FLAGS = 0x1000 | 0x400 | 0x400000  # offline, reparse, recall on data
+RECALL_ON_DATA_ACCESS = 0x400000
+INDIRECT_FLAGS = stat.FILE_ATTRIBUTE_OFFLINE | stat.FILE_ATTRIBUTE_REPARSE_POINT | RECALL_ON_DATA_ACCESS
+
+# FILE_ATTRIBUTE_* and IO_REPARSE_TAG_* (WinNT.h; [MS-FSCC], Reparse Tags).
+# Interpret only tags that don't require opening the object or its target.
+_SYMLINK = "символическая ссылка"
+_ATTRIBUTE_REASONS = {
+    RECALL_ON_OPEN: "загрузка при открытии",
+    RECALL_ON_DATA_ACCESS: "загрузка при обращении к данным",
+    stat.FILE_ATTRIBUTE_OFFLINE: "данные помечены как недоступные локально (OFFLINE)",
+}
+_LINK_TAG_REASONS = {
+    0xA000000C: _SYMLINK,  # IO_REPARSE_TAG_SYMLINK
+    0xA0000003: "точка подключения или перенаправления каталога",  # IO_REPARSE_TAG_MOUNT_POINT
+}
+_CLOUD = "объект облачной синхронизации"
+_PLACEHOLDER = "объект-заполнитель Windows"
+_OTHER_REPARSE = "особый объект файловой системы Windows (reparse point)"
+INDIRECT_REASONS = frozenset((
+    *_ATTRIBUTE_REASONS.values(), *_LINK_TAG_REASONS.values(), _CLOUD, _PLACEHOLDER, _OTHER_REPARSE,
+))
+
+
+class ExcludedDirectory(ValueError):
+    def __init__(self, path, reason):
+        super().__init__(f"Каталог исключён из обхода: {path} ({reason})")
+        self.reason = reason
+
+
+class ChangedFile(OSError):
+    pass
 
 
 def indirect(info, *, path=None):
+    return indirect_reason(info, path=path) is not None
+
+
+def indirect_reason(info, *, path=None):
     """DirEntry attributes by default. Supply the path for lstat metadata."""
+    if stat.S_ISLNK(info.st_mode):
+        return _SYMLINK
     flags = getattr(info, "st_file_attributes", 0)
-    if stat.S_ISLNK(info.st_mode) or flags & INDIRECT_FLAGS:
-        return True
-    if not flags & RECALL_ON_OPEN:
-        return False
-    if path is None or os.name != "nt" or not path.name:
-        return True
-    # Confirm ambiguous lstat results with directory enumeration. This also
-    # covers a user-selected root that never passed through os.scandir.
-    listed = listed_attributes(path)
-    return bool(listed & (INDIRECT_FLAGS | RECALL_ON_OPEN) or (listed ^ flags) & 0x10)
+    if not flags & (INDIRECT_FLAGS | RECALL_ON_OPEN):
+        return None
+    tag = getattr(info, "st_reparse_tag", 0)
+    if path is not None and os.name == "nt" and path.name and flags & RECALL_ON_OPEN:
+        # In lstat the same bit can mean extended attributes. Only the
+        # directory listing can confirm it means recall on open. Don't
+        # enumerate again when another attribute already forces a skip.
+        if flags & INDIRECT_FLAGS:
+            flags &= ~RECALL_ON_OPEN
+        else:
+            listed = listed_attributes(path)
+            if (listed ^ flags) & stat.FILE_ATTRIBUTE_DIRECTORY:
+                return "путь изменился во время обхода"
+            flags, tag = listed, 0
+    if flags & stat.FILE_ATTRIBUTE_REPARSE_POINT and tag in _LINK_TAG_REASONS:
+        return _LINK_TAG_REASONS[tag]
+    for attribute, reason in _ATTRIBUTE_REASONS.items():
+        if flags & attribute:
+            return reason
+    if flags & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+        if (tag & ~0x0000F000) == 0x9000001A:  # IO_REPARSE_TAG_CLOUD and CLOUD_1 through CLOUD_F
+            return _CLOUD
+        if tag == 0x80000015:  # IO_REPARSE_TAG_FILE_PLACEHOLDER (legacy Windows Shell)
+            return _PLACEHOLDER
+        return _OTHER_REPARSE
+    return None
 
 
 def checked_root(path):
@@ -42,8 +94,9 @@ def checked_directory(path):
         raise ValueError("Сетевые диски исключены из локального наблюдения.")
     for part in (*reversed(root.parents), root):
         info = part.lstat()
-        if indirect(info, path=part) or not stat.S_ISDIR(info.st_mode):
-            raise ValueError(f"Путь проходит через ссылку, облачный объект или файл: {part}")
+        reason = indirect_reason(info, path=part)
+        if reason or not stat.S_ISDIR(info.st_mode):
+            raise ExcludedDirectory(part, reason or "не каталог")
     return root, info
 
 
@@ -199,8 +252,8 @@ def file_measure(path, info):
             raise ct.WinError(ct.get_last_error())
         # The enumeration already excluded RECALL_ON_OPEN. On the handle
         # the same bit denotes extended attributes and is safe to retain.
-        if basic.attrs & (0x10 | INDIRECT_FLAGS):
-            raise OSError("Объект изменился во время обхода")
+        if basic.attrs & (stat.FILE_ATTRIBUTE_DIRECTORY | INDIRECT_FLAGS):
+            raise ChangedFile("файл изменился во время обхода")
         if not extended(handle, 1, ct.byref(standard), ct.sizeof(standard)):
             raise ct.WinError(ct.get_last_error())
         allocated = standard.allocated

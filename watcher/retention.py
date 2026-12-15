@@ -23,12 +23,14 @@ def _local_time(at):
     return datetime.fromtimestamp(at, timezone.utc).astimezone()
 
 
-def prune_ids(records, now, budget, incoming=None):
+def prune_ids(records, now, budget, incoming=None, *, preserve_daily=False, preserve_pairs=False):
     """IDs to delete after expiry. Include the pending record before pruning.
 
     Order by completion timestamp, not insertion order (late writes, clock
     changes). The highest ID wins a tie. Protect the two latest measurements
     per scope even when they fall into one older calendar bucket.
+    For page headroom, preserve daily anchors and pairs rather than applying
+    the full compressed-byte budget policy to a nonessential reservation.
     """
     remove = []
     counts, sizes = Counter(), Counter()
@@ -45,7 +47,7 @@ def prune_ids(records, now, budget, incoming=None):
         bucket = day if age >= HOURLY_DETAIL else (day, local.hour, local.utcoffset(), age < FULL_DETAIL)
         duplicate = bucket in seen
         seen.add(bucket)
-        if duplicate and age >= FULL_DETAIL and counts[scope] >= 2:
+        if duplicate and age >= FULL_DETAIL and counts[scope] >= 2 and row.key != incoming:
             remove.append(row.key)
             continue
 
@@ -66,7 +68,8 @@ def prune_ids(records, now, budget, incoming=None):
             group[scope].append(row)
 
     excess = sum(sizes.values()) - budget
-    for group in groups:
+    eligible = groups[:3] if preserve_daily else groups[:4] if preserve_pairs else groups
+    for group in eligible:
         if excess <= 0:
             break
         # Within a tier, thin the largest contributor first, oldest first

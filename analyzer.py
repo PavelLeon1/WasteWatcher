@@ -15,23 +15,31 @@ def main(argv=None):
     parser.add_argument("--verbose", action="store_true", help="записывать причины и пути пропусков в локальный журнал")
     parser.add_argument("--after-login", action="store_true", help="отложить первый фоновый обход на две минуты")
     parser.add_argument("--data-dir", metavar="PATH", help="точный путь к собственному каталогу данных WasteWatcher")
+    parser.add_argument("--existing-history", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
+    if args.existing_history and not args.watch:
+        parser.error("--existing-history используется с --watch")
     if args.after_login and not args.watch:
         parser.error("--after-login используется с --watch")
     from watcher.history import Busy, setup_log
-    from watcher.storage import history_location, open_history
+    from watcher.storage import history_location, open_history, open_location
     from watcher.monitor import run_watch
-    from watcher.platform_io import checked_root, signal_monitor
+    from watcher.platform_io import checked_root, monitor_running, signal_monitor
     from watcher.views import size
 
     try:
         default = os.environ.get("SystemDrive", "C:") + "\\" if os.name == "nt" else "/"
         if args.watch:
-            run_watch(args.path or default, args.data_dir, login=args.after_login, verbose=args.verbose)
+            run_watch(args.path or default, args.data_dir, login=args.after_login, verbose=args.verbose,
+                      require_existing=args.existing_history)
             return 0
-        if args.stop and signal_monitor(history_location(args.data_dir)[0]):
-            return 0
-        history = open_history(args.data_dir, not (args.scan or args.stop))
+        if args.stop:
+            directory, _ = history_location(args.data_dir)
+            if directory is None or signal_monitor(directory) or not directory.exists():
+                return 0
+            history = open_location(directory, existing=True)
+        else:
+            history = open_history(args.data_dir, not args.scan)
         if history is None:
             return 0
         role = "cli" if args.scan or args.stop else "desktop"
@@ -43,7 +51,8 @@ def main(argv=None):
         if not target and not args.scan:
             import time
             active = history.monitor_state()
-            if active and time.time() - active[1] < 30 and os.path.isdir(active[0]):
+            if (active and 0 <= time.time() - active[1] < 30 and os.path.isdir(active[0])
+                    and (os.name != "nt" or monitor_running(history.directory))):
                 target = active[0]
         root = checked_root(target or default)
         if args.scan:
