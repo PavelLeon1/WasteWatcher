@@ -8,17 +8,32 @@ import stat
 import sys
 import time
 import zlib
+from dataclasses import dataclass
 from pathlib import Path
 
 from .platform_io import checked_directory, checked_root, indirect, signal_monitor
-from .recovery import retry
-from .scanning import Cancelled, Snapshot, scan
+from .recovery import retry, transient
+from .retention import HOUR, LIFETIME, Record, prune_ids
+from .scanning import MIB, Cancelled, Snapshot, scan
 
 PROJECT = Path(sys.executable).parent if getattr(sys, "frozen", False) else Path(__file__).resolve().parents[1]
 DATA = PROJECT / ".wastewatcher"
 SIGNATURE = "WasteWatcher local data v1\n"
 APP_ID = 0x57535431
 LOG = logging.getLogger("wastewatcher")
+SNAPSHOT_BUDGET = 384 * MIB
+DATABASE_LIMIT = 512 * MIB
+
+
+@dataclass(frozen=True)
+class HistoryUsage:
+    """Global compressed storage and actual coverage of the selected scope."""
+    used_bytes: int
+    budget_bytes: int
+    snapshot_count: int
+    area_count: int
+    oldest: float | None
+    newest: float | None
 
 
 class Busy(Exception):
@@ -92,6 +107,8 @@ def exclusive(path):
 class History:
     def __init__(self, directory=DATA, *, timeout=10, existing=False):
         self.timeout = timeout
+        self._next_thinning = 0
+        self._next_maintenance = 0
         self.directory = Path(directory)
         prepare(self.directory, existing=existing)
         info = self.directory.lstat()
@@ -107,6 +124,7 @@ class History:
                 CREATE TABLE IF NOT EXISTS snaps(
                     id INTEGER PRIMARY KEY, target TEXT, volume TEXT, at REAL, body BLOB);
                 CREATE INDEX IF NOT EXISTS snap_time ON snaps(target, volume, at);
+                CREATE INDEX IF NOT EXISTS snap_expiry ON snaps(at);
                 CREATE TABLE IF NOT EXISTS samples(target TEXT, volume TEXT, at REAL, free INTEGER);
                 CREATE INDEX IF NOT EXISTS sample_time ON samples(target, volume, at);
                 CREATE INDEX IF NOT EXISTS sample_expiry ON samples(at);
@@ -124,16 +142,67 @@ class History:
             safe_file(Path(str(self.path) + suffix))
         db = sqlite3.connect(self.path, timeout=self.timeout)
         try:
-            db.execute("PRAGMA max_page_count=65536")
+            page_size = db.execute("PRAGMA page_size").fetchone()[0]
+            db.execute(f"PRAGMA max_page_count={DATABASE_LIMIT // page_size}")
             with db:
                 yield db
         finally:
             db.close()
 
-    def sample(self, root, volume, at, free):
+    def usage(self, root, volume):
         with self.connection() as db:
-            db.execute("INSERT INTO samples VALUES(?,?,?,?)", (os.path.normcase(str(root)), volume, at, free))
-            db.execute("DELETE FROM samples WHERE at < ?", (at - 30 * 86400,))
+            total, count, area_count, oldest, newest = db.execute("""
+                SELECT COALESCE(SUM(length(body)), 0), COUNT(*),
+                       COUNT(*) FILTER (WHERE target=?1 AND volume=?2),
+                       MIN(at) FILTER (WHERE target=?1 AND volume=?2),
+                       MAX(at) FILTER (WHERE target=?1 AND volume=?2)
+                FROM snaps""", (os.path.normcase(str(root)), volume)).fetchone()
+        return HistoryUsage(total, SNAPSHOT_BUDGET, count, area_count, oldest, newest)
+
+    @staticmethod
+    def _expire(db, now):
+        # Both DELETEs are indexed and acquire the write lock before planning.
+        cutoff = (now - LIFETIME,)
+        db.execute("DELETE FROM snaps WHERE at < ?", cutoff)
+        db.execute("DELETE FROM samples WHERE at < ?", cutoff)
+
+    @staticmethod
+    def _thin(db, now, incoming=None):
+        rows = [Record(*row) for row in db.execute("SELECT id,target,volume,at,length(body) FROM snaps")]
+        if incoming is not None:
+            rows.append(incoming)
+        remove = prune_ids(rows, now, SNAPSHOT_BUDGET, incoming.key if incoming else None)
+        db.executemany("DELETE FROM snaps WHERE id=?", ((key,) for key in remove))
+
+    def maintain(self):
+        """Called by the desktop reader, including when observation is off."""
+        clock = time.monotonic()
+        if clock < self._next_maintenance:
+            return
+        try:
+            self._poll(time.time())
+        except sqlite3.OperationalError as exc:
+            if not transient(exc, False):
+                raise
+            LOG.debug("history maintenance deferred: database busy")
+        self._next_maintenance = clock + 60
+
+    def sample(self, root, volume, at, free):
+        self._poll(at, (os.path.normcase(str(root)), volume, at, free))
+
+    def _poll(self, at, sample=None):
+        thin = at >= self._next_thinning
+        with self.connection() as db:
+            if sample is None:
+                db.execute("PRAGMA busy_timeout=0")  # Never queue idle cleanup behind another writer.
+            self._expire(db, at)
+            # If scans stall, thin hourly. Normal minute polls need no full pass.
+            if thin:
+                self._thin(db, at)
+            if sample is not None:
+                db.execute("INSERT INTO samples VALUES(?,?,?,?)", sample)
+        if thin:
+            self._next_thinning = at + HOUR
 
     def timeline(self, root, volume, start, end):
         with self.connection() as db:
@@ -157,27 +226,18 @@ class History:
 
     def _store(self, snap, target, body):
         now = snap.finished
+        if len(body) > SNAPSHOT_BUDGET:
+            raise ValueError(f"Снимок превышает локальный лимит истории {SNAPSHOT_BUDGET // MIB} МиБ.")
         with self.connection() as db:
-            db.execute("DELETE FROM snaps WHERE at < ?", (now - 30 * 86400,))
-            # Keep recent detail and the final snapshot of each older UTC day.
-            db.execute("""DELETE FROM snaps WHERE at < ? AND id NOT IN
-                          (SELECT MAX(id) FROM snaps WHERE at < ? GROUP BY target,volume,CAST(at/86400 AS INT))""",
-                       (now - 2 * 86400, now - 2 * 86400))
-            # Budget compressed snapshots globally and leave room for the write
-            # transaction, indexes and free-space samples.
-            budget = 128 * 1024 * 1024 - len(body)
-            if budget < 0:
-                raise ValueError("Снимок превышает локальный лимит истории 128 МиБ.")
-            used = 0
-            for key, length in db.execute("SELECT id,length(body) FROM snaps ORDER BY id DESC"):
-                used += length
-                if used > budget:
-                    db.execute("DELETE FROM snaps WHERE id <= ?", (key,))
-                    break
-            db.execute("INSERT INTO snaps(target,volume,at,body) VALUES(?,?,?,?)",
-                       (target, snap.volume, now, body))
+            self._expire(db, now)
+            # Reuse freed pages before inserting a possibly large BLOB. All
+            # deletions roll back if either the snapshot or its sample fails.
+            key = db.execute("SELECT COALESCE(MAX(id), 0) + 1 FROM snaps").fetchone()[0]
+            self._thin(db, now, Record(key, target, snap.volume, now, len(body)))
+            db.execute("INSERT INTO snaps(id,target,volume,at,body) VALUES(?,?,?,?,?)",
+                       (key, target, snap.volume, now, body))
             db.execute("INSERT INTO samples VALUES(?,?,?,?)", (target, snap.volume, now, snap.free))
-            db.execute("DELETE FROM samples WHERE at < ?", (now - 30 * 86400,))
+        self._next_thinning = now + HOUR
 
     def index(self, root, volume, start=0, end=float("inf"), *, last_two=False):
         order = "at DESC,id DESC LIMIT 2" if last_two else "at,id"

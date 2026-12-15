@@ -1,6 +1,7 @@
 from bisect import bisect_left
 import os
 import queue
+import sqlite3
 import threading
 import time
 import tkinter as tk
@@ -18,7 +19,8 @@ from .platform_io import checked_root, monitor_running, signal_monitor
 from .recovery import log_failure
 from .scanning import Cancelled, LinkCoverage, subtree_sizes
 from .views import (LAST_TWO, bounds, chart_points, child_index, file_differences, file_kind,
-                    folder_changes, link_notice, observation_summary, signed, size, skip_group, stamp, tiles)
+                    folder_changes, history_usage_summary, link_notice, observation_summary,
+                    signed, size, skip_group, stamp, tiles)
 
 COLORS = ["#2e5488", "#2c67a2", "#35567a", "#385b9b", "#366287", "#475b84"]
 MAP_MODES = ("Занято сейчас", "Прирост", "Уменьшение")
@@ -289,6 +291,26 @@ class Window:
         self.change_nav_layout = flow(self.change_label.master, self.change_label.master.winfo_children())
         self.change_rows = table(hist, [("Папка", 340), ("Было", 110), ("Стало", 110), ("Изменение", 120)])
         self.change_rows.bind("<Double-1>", self.enter_change)
+        storage = ttk.Frame(hist, style="Surface.TFrame", padding=(10, 7))
+        storage.pack(fill="x", pady=(8, 0))
+        title = ttk.Label(storage, text="Хранилище истории   ·   Сбалансированный профиль",
+                          style="Surface.TLabel", foreground=INK, font=("Segoe UI", 10, "bold"))
+        title.pack(anchor="w")
+        self.usage_label = ttk.Label(storage, style="Surface.TLabel")
+        self.usage_label.pack(anchor="w")
+        ttk.Style(window).configure("History.Horizontal.TProgressbar", background=ACCENT, troughcolor=BG,
+                                    lightcolor=ACCENT, darkcolor=ACCENT, bordercolor=BG, thickness=px(window, 7))
+        self.usage_bar = ttk.Progressbar(storage, style="History.Horizontal.TProgressbar")
+        self.usage_bar.pack(fill="x", pady=4)
+        self.usage_area = ttk.Label(storage, style="Surface.TLabel")
+        self.usage_area.pack(anchor="w")
+        policy = ttk.Label(storage, style="Surface.TLabel",
+                           text="Если хватает места: до 6 ч все снимки, затем по часам до 48 ч и по дням до 30 суток.")
+        policy.pack(anchor="w")
+        def wrap_usage(event):
+            for label in (title, self.usage_label, self.usage_area, policy):
+                label.configure(wraplength=max(80, event.width - px(storage, 30)))
+        storage.bind("<Configure>", wrap_usage)
         modes = row_frame(current)
         self.map_mode = tk.StringVar(value=MAP_MODES[0])
         self.mode_buttons = []
@@ -404,7 +426,13 @@ class Window:
             self.next_history = chosen
             self.close()
 
+    def show_usage(self, total, area="", percent=0):
+        self.usage_label.configure(text=total)
+        self.usage_area.configure(text=area)
+        self.usage_bar.configure(value=percent)
+
     def source_changed(self):
+        self.show_usage("Чтение хранилища…")
         self.source_label.configure(text=f"Область наблюдения   {self.root}")
         self.arrange_controls()
         self.map_path = self.change_path = "."
@@ -445,6 +473,7 @@ class Window:
         self.revision += 1
         self.cache_key = None
         self.chart_key = None
+        self.usage_at = 0
         self.refresh_at = 0
 
     def capture(self):
@@ -492,7 +521,9 @@ class Window:
         boot = first if self.period_settings[0] == "С запуска Windows" else None
         last_two = self.period_settings[0] == LAST_TWO
         root, revision, previous, chart_key = self.root, self.revision, self.cache_key, self.chart_key
+        usage_due = time.monotonic() >= self.usage_at
         def read():
+            self.db.maintain()
             volume = str(root.stat().st_dev)
             index = self.db.index(root, volume, first, end, last_two=last_two)
             interval = (first, end)
@@ -517,11 +548,19 @@ class Window:
                 # Tk needs the index and displayed details, not 100k+ per-directory stat lists.
                 display = replace(latest, folders={}, recent=[], single_index=None, hard_links=[]) if latest else None
                 update = (display, baseline, sizes, child_index(sizes), changes, direct, movement, child_index(movement), files)
-            return revision, key, edges, chart, update, self.db.monitor_state()
+            # Other areas can change the total without changing this period's endpoints.
+            usage = None
+            if usage_due or update is not None:
+                try:
+                    usage = history_usage_summary(self.db.usage(root, volume))
+                except (sqlite3.Error, OSError, ValueError, OverflowError) as exc:
+                    log_failure("history_usage", exc)
+                    usage = ("Статистика хранилища временно недоступна",)
+            return revision, key, edges, chart, update, self.db.monitor_state(), usage
         self.fetch_job = self.jobs.submit(read)
 
     def accept(self, payload):
-        revision, key, edges, chart, update, state = payload
+        revision, key, edges, chart, update, state, usage = payload
         if revision != self.revision:
             return
         fresh = state and time.time() - state[1] < 30
@@ -544,6 +583,9 @@ class Window:
             self.samples, self.gaps, summary = chart
             self.observed_period.configure(text=summary)
             self.plot()
+        if usage is not None:
+            self.show_usage(*usage)
+            self.usage_at = time.monotonic() + 60
         if update is None:
             return
         self.cache_key = key
@@ -617,6 +659,8 @@ class Window:
                 self.refresh_at = time.monotonic() + 5
                 self.request()
         except Exception as exc:
+            self.show_usage("Статистика хранилища временно недоступна")
+            self.usage_at = 0
             self.status.configure(text=f"Ошибка чтения истории: {exc}")
             self.refresh_at = time.monotonic() + 5
             log_failure("refresh", exc)

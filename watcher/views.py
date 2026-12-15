@@ -113,6 +113,30 @@ def stamp(value):
     return datetime.fromtimestamp(value).strftime("%d.%m %H:%M")
 
 
+def history_usage_summary(usage):
+    """Global compressed bytes, but only the selected area's actual time span."""
+    percent = 100 * usage.used_bytes / usage.budget_bytes
+    label = f"{percent:.0f} %"
+    if 0 < percent < 1:
+        label = "<1 %"
+    elif 99 < percent < 100:
+        label = ">99 %"
+    used = size(usage.used_bytes).replace(".0 ", " ")
+    budget = size(usage.budget_bytes).replace(".0 ", " ")
+    total = f"Занято {used} из {budget} ({label})   ·   Снимков всего: {usage.snapshot_count}"
+    area = "В выбранной области пока нет снимков"
+    if usage.area_count == 1:
+        area = f"В выбранной области один снимок: {stamp(usage.oldest)}"
+    elif usage.area_count > 1:
+        minutes = int((usage.newest - usage.oldest) // 60)
+        days, rest = divmod(minutes, 24 * 60)
+        hours, mins = divmod(rest, 60)
+        length = " ".join(f"{n} {unit}" for n, unit in ((days, "дн."), (hours, "ч"), (mins, "мин")) if n)
+        area = (f"Снимков в области: {usage.area_count}   ·   Доступная история: {length or '<1 мин'}"
+                f" ({stamp(usage.oldest)} – {stamp(usage.newest)})")
+    return total, area, min(100, percent)
+
+
 def bounds(period, start="", end=""):
     now = datetime.now()
     if period == LAST_TWO:
