@@ -11,7 +11,9 @@ from datetime import date, datetime
 from pathlib import Path
 from tkinter import filedialog, font, messagebox, ttk
 
-from .appearance import BG, INK, MUTED, NAV, NAV_TEXT, ACCENT, brand, decorate, flow, gradient, px, scroll_page, show_full_cells
+from .appearance import (ACCENT, BG, INK, MUTED, NAV, SMALL, STRONG, SURFACE,
+                         brand, decorate, flow, nav_button, px, scroll_page, show_full_cells)
+from .figures import MAP_MODES, paint_map, plot
 from .history import Busy, setup_log
 from .help_dialog import show_help
 from .monitor import set_startup, start_background, startup_commands, startup_value
@@ -21,22 +23,23 @@ from .scanning import Cancelled, LinkCoverage, subtree_sizes
 from .views import (LAST_HOUR, LAST_TWO, YESTERDAY, bounds, chart_points, child_index, comparison_index,
                     comparison_note, file_differences, file_kind, folder_changes, history_usage_summary,
                     link_notice, observation_status, observation_summary, observer_fresh, signed, size,
-                    skip_group, stamp, tiles)
-
-COLORS = ["#2e5488", "#2c67a2", "#35567a", "#385b9b", "#366287", "#475b84"]
-MAP_MODES = ("Занято сейчас", "Прирост", "Уменьшение")
+                    skip_group, stamp)
 
 
-def table(parent, columns):
+def table(parent, columns, numeric=(), stretch=(0,)):
     frame = ttk.Frame(parent)
     frame.pack(fill="both", expand=True)
     names = [str(i) for i in range(len(columns))]
     view = ttk.Treeview(frame, columns=names, show="headings", selectmode="browse", height=5)
-    heading = font.Font(parent, font=("Segoe UI",10,"bold"))
+    heading = font.Font(parent, font=STRONG)
     for i, (title, width) in enumerate(columns):
-        view.heading(str(i), text=title, anchor="w")
+        alignment = "e" if i in numeric else "w"
+        view.heading(str(i), text=title, anchor=alignment)
         minimum = heading.measure(title) + px(parent, 22)
-        view.column(str(i), width=max(px(parent,width), minimum), minwidth=minimum, stretch=i == 0)
+        if i in stretch:
+            minimum = max(minimum, px(parent, 150))
+        view.column(str(i), width=max(px(parent, width), minimum), minwidth=minimum,
+                    anchor=alignment, stretch=i in stretch)
     ybar = ttk.Scrollbar(frame, command=view.yview)
     xbar = ttk.Scrollbar(frame, orient="horizontal", command=view.xview)
     def scrollbar(bar, first, last):
@@ -55,7 +58,10 @@ def table(parent, columns):
     view.pager = ttk.Frame(frame)
     view.page_info = ttk.Label(view.pager)
     view.page_info.pack(side="left")
-    view.tag_configure("stripe", background="#f2f6fc")
+    view.tag_configure("stripe", background="#F6F9F9")
+    # Keep prompts out of the data model: no phantom rows, focus or drill-down targets.
+    view.empty = ttk.Label(view, style="Surface.TLabel", justify="center")
+    view.bind("<Configure>", lambda e: view.empty.configure(wraplength=max(60, e.width - px(view, 26))))
     def details(event):
         iid = view.identify_row(event.y) if event.type == tk.EventType.ButtonPress else view.focus()
         if not iid:
@@ -82,12 +88,17 @@ def table(parent, columns):
     view.bind("<F2>", details)
     show_full_cells(view)
     for caption, step in (("‹ Назад", -100), ("Далее ›", 100)):
-        ttk.Button(view.pager, text=caption, command=lambda s=step: render_page(view, view.offset+s)).pack(side="left", padx=3)
+        ttk.Button(view.pager, text=caption, width=-1, command=lambda s=step: render_page(view, view.offset+s)).pack(side="left", padx=3)
     return view
 
 
-def fill(view, rows):
+def fill(view, rows, empty="Нет данных за выбранный период"):
     view.rows = list(rows)
+    if view.rows:
+        view.empty.place_forget()
+    else:
+        view.empty.configure(text=empty)
+        view.empty.place(relx=.5, rely=.5, y=px(view, 14), anchor="center")
     render_page(view, 0)
 
 
@@ -108,7 +119,7 @@ def path_details(parent, view):
     bar = row_frame(parent)
     ttk.Label(bar, text="Полный путь").pack(side="left", padx=(0, 8))
     value = tk.StringVar()
-    ttk.Entry(bar, textvariable=value, state="readonly").pack(side="left", fill="x", expand=True)
+    entry = ttk.Entry(bar, textvariable=value, state="readonly")
     def select(event=None):
         selection = view.selection()
         value.set(view.rows[view.offset+view.index(selection[0])][-1] if selection else "")
@@ -117,7 +128,8 @@ def path_details(parent, view):
         if value.get():
             view.clipboard_clear()
             view.clipboard_append(value.get())
-    ttk.Button(bar, text="Копировать", command=copy).pack(side="left", padx=(6, 0))
+    ttk.Button(bar, text="Копировать", command=copy, width=-1).pack(side="right", padx=(6, 0))
+    entry.pack(side="left", fill="x", expand=True)
     return value
 
 
@@ -154,72 +166,96 @@ class Window:
         sw, sh = window.winfo_screenwidth(), window.winfo_screenheight()
         window.geometry(f"{min(px(window,1190),sw-40)}x{min(px(window,780),sh-90)}")
         window.minsize(min(px(window,520),650,sw-40), min(px(window,390),450,sh-90))
-        backdrop = gradient(window)
-        backdrop.pack(fill="both", expand=True)
-        self.rail = gradient(backdrop)
+        self.rail = tk.Frame(window, bg=NAV)
         self.rail.pack(side="left", fill="y")
         identity = tk.Frame(self.rail, bg=NAV)
-        identity.pack(fill="x", padx=12, pady=(18,24))
+        identity.pack(fill="x", padx=px(window, 17), pady=px(window, 20))
         brand(identity).pack(side="left")
-        tk.Label(identity, text="WasteWatcher", font=("Segoe UI",14,"bold"), fg="white", bg=NAV).pack(side="left", padx=4)
-        surface = ttk.Frame(backdrop)
-        surface.pack(side="left", fill="both", expand=True, padx=8, pady=8)
-        page = ttk.Frame(scroll_page(surface), padding=(14, 10))
+        tk.Label(identity, text="WasteWatcher", font=("Segoe UI", 13, "bold"),
+                 fg=SURFACE, bg=NAV).pack(side="left", padx=px(window, 5))
+        surface = ttk.Frame(window)
+        surface.pack(side="left", fill="both", expand=True)
+        self.body = scroll_page(surface)
+        page = ttk.Frame(self.body, padding=(px(window, 20), px(window, 13)))
         page.pack(fill="both", expand=True)
-        top = row_frame(page)
-        self.page_title = ttk.Label(top, text="История", font=("Segoe UI", 21, "bold"))
-        self.page_title.pack(side="left")
-        self.help_button = ttk.Button(top, text="Как пользоваться", command=lambda: show_help(window, self.db.directory))
-        self.help_button.pack(side="right")
+        top = ttk.Frame(page)
+        top.pack(fill="x", pady=(0, px(window, 7)))
+        top.columnconfigure(0, weight=1)
+        self.page_title = ttk.Label(top, text="История", font=("Segoe UI", 19, "bold"))
+        self.help_button = ttk.Button(top, text="Как пользоваться", width=-1, command=lambda: show_help(window, self.db.directory))
         self.compact_nav = ttk.Combobox(top, state="readonly", width=21)
-        self.indicator = ttk.Label(page, foreground=ACCENT)
-        self.indicator.pack(fill="x", pady=(0,5))
-        locations = ttk.Frame(page, style="Surface.TFrame", padding=(10,5))
-        locations.pack(fill="x", pady=(2,6))
-        locations.columnconfigure(0, weight=1)
-        self.source_label = ttk.Label(locations, style="Surface.TLabel")
-        self.source_label.grid(row=0,column=0,sticky="ew")
-        self.storage_label = ttk.Label(locations, style="Surface.TLabel", text=f"Снимки и журналы   {history.directory}")
-        self.storage_label.grid(row=2,column=0,sticky="ew")
-        ttk.Separator(locations).grid(row=1,column=0,columnspan=2,sticky="ew",pady=3)
+        self.periodbar = top
+        periodbar = ttk.Frame(top)
+        ttk.Label(periodbar, text="Период", foreground=MUTED).pack(side="left", padx=(0, px(window, 8)))
+        self.period = tk.StringVar(value="Сегодня")
+        periods = ["Сегодня", YESTERDAY, LAST_HOUR, LAST_TWO, "7 дней", "30 дней", "Свой период"]
+        if os.name == "nt":
+            periods.insert(1, "С запуска Windows")
+        self.period_box = ttk.Combobox(periodbar, width=23, state="readonly", textvariable=self.period, values=periods)
+        self.period_box.pack(side="left")
+        self.period_box.bind("<<ComboboxSelected>>", self.period_changed)
+        self.dates = ttk.Frame(page)
+        self.start, self.end = tk.StringVar(value=str(date.today())), tk.StringVar(value=str(date.today()))
+        for label, variable in (("С", self.start), ("по", self.end)):
+            group = ttk.Frame(self.dates)
+            ttk.Label(group, text=label).pack(side="left", padx=4)
+            ttk.Entry(group, width=17, textvariable=variable).pack(side="left")
+        ttk.Button(self.dates, text="Применить", command=self.apply_dates)
+        flow(self.dates, self.dates.winfo_children())
+
+        locations = ttk.Frame(page)
+        locations.pack(fill="x")
+        locations.columnconfigure(1, weight=1)
+        captions = []
+        for i, caption in enumerate(("Область наблюдения", "Снимки и журналы")):
+            label = ttk.Label(locations, text=caption, font=SMALL, foreground=MUTED)
+            label.grid(row=i, column=0, sticky="w", padx=(0, px(page, 14)))
+            captions.append(label)
+        self.source_label = ttk.Label(locations, font=STRONG)
+        self.storage_label = ttk.Label(locations, text=str(history.directory))
         self.source = ttk.Button(locations, text="Выбрать папку", style="Quiet.TButton", command=self.choose)
-        self.source.grid(row=0,column=1,sticky="e")
-        storage_actions = ttk.Frame(locations, style="Surface.TFrame")
-        storage_actions.grid(row=2,column=1,sticky="e")
+        storage_actions = ttk.Frame(locations)
         self.open_storage_button = ttk.Button(storage_actions, text="Открыть", style="Quiet.TButton", command=self.open_storage)
         if os.name == "nt":
             self.open_storage_button.pack(side="left")
         self.storage_button = ttk.Button(storage_actions, text="Сменить…", style="Quiet.TButton", command=self.storage_settings)
         self.storage_button.pack(side="left")
         def wrap_paths(event):
-            width = max(50, event.width - storage_actions.winfo_reqwidth() - px(page,42))
-            for label in (self.source_label, self.storage_label):
-                label.configure(wraplength=width)
+            # Reserve enough room for both sets of actions, also outside Windows.
+            actions = max(self.source.winfo_reqwidth(), storage_actions.winfo_reqwidth())
+            left = max(label.winfo_reqwidth() for label in captions) + px(page, 14)
+            stacked = event.width - actions - left < px(page, 170)
+            separate_actions = event.width < actions + left + px(page, 6)
+            for i, (label, action) in enumerate(((self.source_label, self.source), (self.storage_label, storage_actions))):
+                row = i * (3 if separate_actions else 2 if stacked else 1)
+                captions[i].grid_configure(row=row)
+                if separate_actions:
+                    action.grid(row=row+2, column=0, columnspan=3, sticky="w")
+                else:
+                    action.grid(row=row, column=2, columnspan=1, sticky="e")
+                label.grid(row=row+1 if stacked else row, column=0 if stacked else 1,
+                           columnspan=3 if stacked else 1, sticky="ew")
+                label.configure(wraplength=max(50, event.width - (0 if stacked else actions + left) - px(page, 8)))
         locations.bind("<Configure>", wrap_paths)
         controls = row_frame(page)
         self.measure = ttk.Button(controls, text="Сделать снимок", style="Accent.TButton", command=self.capture)
-        self.measure.pack(side="left", padx=6)
-        self.watch_button = ttk.Button(controls, command=self.watch)
-        self.watch_button.pack(side="left")
+        self.watch_button = ttk.Button(controls, text="Наблюдать в фоне", command=self.watch)
         self.login = tk.BooleanVar()
         self.login_check = ttk.Checkbutton(controls, text="Запускать фон при входе в Windows", variable=self.login, command=self.toggle_login)
-        if os.name == "nt":
-            self.login_check.pack(side="right")
         toolbar = [self.measure, self.watch_button]
         if os.name == "nt":
             toolbar.append(self.login_check)
         self.arrange_controls = flow(controls, toolbar)
+        self.indicator = ttk.Label(page, foreground=MUTED, font=SMALL)
+        self.indicator.pack(fill="x", pady=(px(page, 2), px(page, 9)))
 
         self.tabs = ttk.Notebook(page, style="Pages.TNotebook")
         self.sections, self.nav_buttons = [], []
         def tab(text):
-            frame = ttk.Frame(self.tabs, padding=10)
+            frame = ttk.Frame(self.tabs)
             self.tabs.add(frame, text=text)
             self.sections.append(text)
-            button = tk.Button(self.rail, text=text, anchor="w", relief="flat", borderwidth=0, highlightthickness=0,
-                               cursor="hand2", padx=12, pady=7, font=("Segoe UI",10), bg=NAV, fg=NAV_TEXT,
-                               activebackground="#305e98", activeforeground="white", command=lambda: self.tabs.select(frame))
-            button.pack(fill="x", padx=12, pady=2)
+            button = nav_button(self.rail, len(self.nav_buttons), text, lambda: self.tabs.select(frame))
             self.nav_buttons.append(button)
             return frame
         hist = tab("История")
@@ -235,63 +271,65 @@ class Window:
         def responsive(event):
             if event.widget is not window:
                 return
-            wide = event.width >= px(window, 1050)
-            narrow = event.width < px(window, 575)
-            if (wide,narrow) == (self.wide,self.narrow_header):
+            wide = event.width >= px(window, 1050) and event.height >= self.rail.winfo_reqheight()
+            narrow = event.width < px(window, 780)
+            if (wide, narrow) == (self.wide, self.narrow_header):
                 return
-            self.wide,self.narrow_header = wide,narrow
-            self.compact_nav.pack_forget()
-            self.page_title.pack_forget()
-            self.help_button.pack_forget()
-            self.page_title.pack(side="top" if narrow else "left", anchor="w")
-            self.help_button.pack(side="top" if narrow else "right", anchor="w")
+            self.wide, self.narrow_header = wide, narrow
             if wide:
                 self.rail.pack(before=surface, side="left", fill="y")
+                self.compact_nav.grid_remove()
+                self.page_title.grid(row=0, column=0, sticky="w")
             else:
                 self.rail.pack_forget()
-                self.compact_nav.pack(side="top" if narrow else "right", anchor="w", padx=4)
+                self.page_title.grid_remove()
+                self.compact_nav.grid(row=0, column=0, sticky="w")
+            self.help_button.configure(text="Справка" if narrow else "Как пользоваться")
+            self.help_button.grid(row=0, column=2, sticky="e")
+            periodbar.grid(row=1 if narrow else 0, column=0 if narrow else 1, columnspan=3 if narrow else 1,
+                           sticky="w" if narrow else "e", padx=0 if narrow else px(window, 12),
+                           pady=(px(window, 7) if narrow else 0, 0))
             self.section_changed()
         window.bind("<Configure>", responsive, add="+")
-        periodbar = row_frame(page)
-        ttk.Label(periodbar, text="Период", foreground=MUTED).pack(side="left", padx=(0, 8))
-        self.period = tk.StringVar(value="Сегодня")
-        periods = ["Сегодня", YESTERDAY, LAST_HOUR, LAST_TWO, "7 дней", "30 дней", "Свой период"]
-        if os.name == "nt":
-            periods.insert(1, "С запуска Windows")
-        self.period_box = ttk.Combobox(periodbar, width=23, state="readonly", textvariable=self.period, values=periods)
-        self.period_box.pack(side="left")
-        self.period_box.bind("<<ComboboxSelected>>", self.period_changed)
-        self.dates = ttk.Frame(page)
-        self.periodbar = periodbar
-        self.start, self.end = tk.StringVar(value=str(date.today())), tk.StringVar(value=str(date.today()))
-        for label, variable in (("С", self.start), ("по", self.end)):
-            group = ttk.Frame(self.dates)
-            ttk.Label(group, text=label).pack(side="left", padx=4)
-            ttk.Entry(group, width=17, textvariable=variable).pack(side="left")
-        ttk.Button(self.dates, text="Применить", command=self.apply_dates)
-        flow(self.dates, self.dates.winfo_children())
-        self.tabs.pack(fill="both", expand=True, pady=(8, 4))
-        self.metric = ttk.Label(hist, text="Загрузка истории…", font=("Segoe UI", 16, "bold"))
-        self.metric.pack(anchor="w", pady=(5, 0))
-        self.detail = ttk.Label(hist, foreground=MUTED, wraplength=950)
-        self.detail.pack(anchor="w")
-        self.graph_title = ttk.Label(hist, text="Свободное место на томе", foreground=MUTED)
-        self.graph_title.pack(anchor="w", pady=(5, 0))
-        self.graph = tk.Canvas(hist, height=px(window,145), bg="white", highlightthickness=0)
+        # Otherwise ttk reserves the full History panel's height on every tab,
+        # pushing row details and pagination below the viewport unnecessarily.
+        def fit_active_tab(event):
+            selected = self.tabs.select()
+            if selected and str(event.widget).startswith(selected):
+                requested = self.tabs.nametowidget(selected).winfo_reqheight()
+                if requested > 1 and int(self.tabs.cget("height")) != requested:
+                    self.tabs.configure(height=requested)
+        window.bind("<Configure>", fit_active_tab, add="+")
+        self.tabs.pack(fill="both", expand=True, pady=(0, 4))
+        chart = ttk.Frame(hist, style="Surface.TFrame", padding=(px(window, 14), px(window, 9)))
+        chart.pack(fill="x", pady=(0, px(window, 5)))
+        self.metric = ttk.Label(chart, text="Загрузка истории…", style="Surface.TLabel",
+                                foreground=INK, font=("Segoe UI", 14, "bold"))
+        self.metric.pack(anchor="w")
+        self.detail = ttk.Label(chart, style="Surface.TLabel")
+        self.detail.pack(anchor="w", pady=(2, px(window, 7)))
+        self.graph_title = ttk.Label(chart, text="Свободное место на томе", style="Surface.TLabel",
+                                     foreground=INK, font=STRONG)
+        self.graph_title.pack(anchor="w")
+        self.graph = tk.Canvas(chart, height=px(window, 148), bg=SURFACE, highlightthickness=0)
         self.chart_font = font.nametofont("TkDefaultFont", root=window)
         self.axis = (0, 1)
-        self.graph.pack(fill="x", pady=6)
-        self.observed_period = ttk.Label(hist, foreground=MUTED, wraplength=950)
-        self.observed_period.pack(anchor="w", pady=(0, 4))
+        self.graph.pack(fill="x")
+        self.observed_period = ttk.Label(chart, style="Surface.TLabel", font=SMALL)
+        self.observed_period.pack(anchor="w", pady=(3, 0))
+        def wrap_chart(event):
+            for label in (self.metric, self.detail, self.graph_title, self.observed_period):
+                label.configure(wraplength=max(80, event.width - px(chart, 34)))
+        chart.bind("<Configure>", wrap_chart)
         self.graph.bind("<Configure>", lambda e: self.plot())
         self.graph.bind("<Motion>", self.inspect_graph)
         self.graph.bind("<Leave>", lambda e: self.graph_title.configure(text="Свободное место на томе"))
         self.change_label = self.navigation(hist, "change")
         self.history_map = ttk.Button(self.change_label.master, text="Показать на карте", command=self.show_history_map)
-        self.history_map.pack(side="right")
         self.change_nav_layout = flow(self.change_label.master, self.change_label.master.winfo_children())
-        self.change_rows = table(hist, [("Папка", 340), ("Было", 110), ("Стало", 110), ("Изменение", 120)])
+        self.change_rows = table(hist, [("Папка", 340), ("Было", 110), ("Стало", 110), ("Изменение", 120)], numeric=(1, 2, 3))
         self.change_rows.bind("<Double-1>", self.enter_change)
+        self.change_rows.bind("<Return>", self.enter_change)
         storage = ttk.Frame(hist, style="Surface.TFrame", padding=(10, 7))
         storage.pack(fill="x", pady=(8, 0))
         title = ttk.Label(storage, text="Хранилище истории   ·   Сбалансированный профиль",
@@ -317,57 +355,55 @@ class Window:
         self.mode_buttons = []
         for mode in MAP_MODES:
             button = ttk.Radiobutton(modes, text=mode, value=mode, variable=self.map_mode, command=self.map_page)
-            button.pack(side="left", padx=(0, 12))
             self.mode_buttons.append(button)
         self.map_files = ttk.Button(modes, text="Изменения файлов в этой ветви", command=self.show_map_files)
-        self.map_files.pack(side="right")
         flow(modes, self.mode_buttons + [self.map_files])
         self.map_help = ttk.Label(current, foreground=MUTED, wraplength=760)
         self.map_help.pack(anchor="w")
         self.map_label = self.navigation(current, "map")
-        self.canvas = tk.Canvas(current, height=215, background="white", highlightthickness=0)
+        self.canvas = tk.Canvas(current, height=px(window, 215), background=SURFACE, highlightthickness=0)
         self.canvas.pack(fill="x", pady=4)
         self.canvas.bind("<Configure>", lambda e: self.paint_map())
         self.tile_paths = {}
         self.canvas.bind("<Button-1>", self.click_map)
-        self.map_rows = table(current, [("Папка", 360), ("На диске", 125)])
+        self.map_rows = table(current, [("Папка", 360), ("На диске", 155)], numeric=(1,))
         self.map_rows.bind("<Double-1>", self.enter_map)
-        ttk.Label(big, text="До 200 файлов по занятому месту, от большего к меньшему. Назначение определено по пути.",
+        self.map_rows.bind("<Return>", self.enter_map)
+        ttk.Label(big, text="До 200 самых крупных файлов по месту на диске. Назначение определено по пути.",
                   foreground=MUTED, wraplength=760).pack(anchor="w", pady=(0, 8))
-        self.big_rows = table(big, [("Имя файла", 250), ("Назначение", 165), ("На диске", 100), ("Длина", 100), ("Путь", 195)])
+        self.big_rows = table(big, [("Имя файла", 250), ("Назначение", 200), ("На диске", 100), ("Длина", 100), ("Путь", 195)], numeric=(2, 3), stretch=(0, 4))
         self.big_path = path_details(big, self.big_rows)
         self.changed_tab = changed
         changes_bar = row_frame(changed)
-        self.file_scope_label = ttk.Label(changes_bar)
-        self.file_scope_label.pack(side="left")
-        ttk.Button(changes_bar, text="Весь выбранный диск / каталог", command=self.clear_file_scope).pack(side="right")
+        self.file_scope_label = ttk.Label(changes_bar, font=STRONG)
+        ttk.Button(changes_bar, text="Весь выбранный диск / каталог", command=self.clear_file_scope)
         self.scope_layout = flow(changes_bar, changes_bar.winfo_children())
         self.files_hint = ttk.Label(changed, foreground=MUTED, wraplength=760)
         self.files_hint.pack(anchor="w", pady=(0, 8))
-        self.file_changes = table(changed, [("Имя файла", 220), ("Было", 95), ("Стало", 95), ("Изменение", 155), ("Путь", 210)])
+        self.file_changes = table(changed, [("Имя файла", 220), ("Было", 95), ("Стало", 95), ("Изменение", 175), ("Путь", 210)], numeric=(1, 2, 3), stretch=(0, 4))
         self.diff_path = path_details(changed, self.file_changes)
-        ttk.Label(review, text="Подборка для ручного разбора. В последней колонке указано, почему файл попал в список.",
+        ttk.Label(review, text="Здесь собраны файлы для ручной проверки. Причина отбора не означает, что файл можно удалить.",
                   foreground=MUTED, wraplength=760).pack(anchor="w", pady=(0, 8))
-        self.review_rows = table(review, [("Путь от выбранной папки", 360), ("На диске", 105), ("Основание для проверки", 275)])
+        self.review_rows = table(review, [("Путь от выбранной папки", 360), ("На диске", 105), ("Основание для проверки", 290)], numeric=(1,), stretch=(0, 2))
         self.coverage_summary = ttk.Label(coverage, font=("Segoe UI", 12, "bold"))
         self.coverage_summary.pack(anchor="w")
-        ttk.Label(coverage, text="Пропуск ветви затрагивает её подпапки. При ошибке файла из сравнения исключается сумма файлов непосредственно в его папке.",
+        ttk.Label(coverage, text="Пропуск ветви включает её подпапки. При ошибке чтения файла не сравнивается сумма файлов в самой папке.",
                   foreground=MUTED, wraplength=760).pack(anchor="w", pady=(4, 6))
         filters = row_frame(coverage)
         ttk.Label(filters, text="Показать").pack(side="left", padx=(0, 8))
         self.skip_filter = tk.StringVar(value="Все причины")
-        selector = ttk.Combobox(filters, state="readonly", textvariable=self.skip_filter,
+        selector = ttk.Combobox(filters, width=24, state="readonly", textvariable=self.skip_filter,
                                 values=("Все причины","Нет доступа","Исключено из обхода","Ссылка или смена пути","Ошибка чтения"))
-        selector.pack(side="left")
+        selector.pack(side="left", fill="x")
         selector.bind("<<ComboboxSelected>>", lambda e: self.coverage_page())
-        self.hole_rows = table(coverage, [("Путь", 250), ("Область", 115), ("Причина", 295), ("Случаев", 80)])
-        self.status = ttk.Label(page, foreground=MUTED)
+        self.hole_rows = table(coverage, [("Путь", 250), ("Область", 115), ("Причина", 295), ("Случаев", 90)], numeric=(3,), stretch=(0, 2))
+        self.status = ttk.Label(page, foreground=MUTED, font=SMALL)
         self.status.pack(anchor="w")
         self.period_settings = ("Сегодня", "", "")
         def rewrap(event):
             if event.widget is page:
                 width = max(100, event.width - px(page,65))
-                for label in (self.indicator,self.metric,self.graph_title,self.observed_period,self.detail,self.map_help,self.files_hint,self.status,self.file_scope_label,self.coverage_summary):
+                for label in (self.indicator,self.map_help,self.files_hint,self.status,self.file_scope_label,self.coverage_summary):
                     label.configure(wraplength=width)
                 self.map_label.configure(wraplength=max(80,width-px(page,110)))
                 self.change_label.configure(wraplength=max(80,width-px(page,110)))
@@ -399,10 +435,12 @@ class Window:
     def section_changed(self, event=None):
         i = self.tabs.index("current")
         self.compact_nav.current(i)
-        self.page_title.configure(text=self.sections[i] if self.wide else "WasteWatcher")
+        self.page_title.configure(text=self.sections[i])
         for index, button in enumerate(self.nav_buttons):
-            button.configure(bg="#174786" if index == i else NAV,
-                             fg="white" if index == i else NAV_TEXT)
+            button.set_current(index == i)
+        if event is not None:
+            self.tabs.configure(height=self.tabs.nametowidget(self.tabs.select()).winfo_reqheight())
+            self.body.master.yview_moveto(0)
 
     def open_storage(self):
         try:
@@ -433,7 +471,7 @@ class Window:
 
     def source_changed(self):
         self.show_usage("Чтение хранилища…")
-        self.source_label.configure(text=f"Область наблюдения   {self.root}")
+        self.source_label.configure(text=str(self.root))
         self.arrange_controls()
         self.map_path = self.change_path = "."
         self.file_scope = "."
@@ -631,7 +669,10 @@ class Window:
             self.login.set(registration == "selected")
         self.watch_button.configure(text="Остановить фон" if active else "Наблюдать в фоне")
         self.arrange_controls()
-        self.indicator.configure(text=indicator)
+        if windows:
+            # Group the registration with observer state, not the sample dates.
+            indicator = indicator.replace("\n", "   ", 1)
+        self.indicator.configure(text=indicator, foreground="#943D32" if read_error or start_failed else MUTED)
         if chart is not None:
             self.chart_key = edges
             self.samples, self.gaps, summary = chart
@@ -653,7 +694,7 @@ class Window:
             self.map_mode.set(MAP_MODES[0])
         self.snapshot = latest
         self.metric.configure(text="Нет снимков за этот период")
-        self.detail.configure(text="Сделайте снимок или включите наблюдение. Для сравнения нужны два снимка.")
+        self.detail.configure(text="Для сравнения папок нужны два снимка. Выберите другой период или сделайте новый снимок.")
         if latest:
             self.metric.configure(text=f"Свободно на момент снимка   {size(latest.free)}")
             self.detail.configure(text=f"Первый замер в периоде · {stamp(latest.finished)}. Следующий снимок позволит сравнить папки.")
@@ -675,10 +716,12 @@ class Window:
         self.change_page()
         self.big_path.set("")
         fill(self.big_rows, ((Path(path).name, file_kind(latest.root, path), size(actual), size(logical), str(self.root / path))
-                             for actual, path, logical in (latest.largest if latest else [])))
+                             for actual, path, logical in (latest.largest if latest else [])),
+             "В снимке нет данных о крупных файлах" if latest else self.metric.cget("text"))
         self.files_page()
         fill(self.review_rows, ((path, size(actual), reason) for actual, path, logical, reason in (latest.candidates if latest else [])
-                                if file_kind(latest.root, path) not in {"Компонент Windows","Компонент программы","Исполняемый файл"}))
+                                if file_kind(latest.root, path) not in {"Компонент Windows","Компонент программы","Исполняемый файл"}),
+             "В этом снимке нет файлов для проверки" if latest else self.metric.cget("text"))
         self.coverage_page()
         if not self.scan_job and latest:
             self.status.configure(text=f"Снимок {stamp(latest.finished)} · мест с пропусками: {len(latest.holes)} · размеры указаны на диске")
@@ -735,44 +778,7 @@ class Window:
         self.graph_title.configure(text=f"Свободное место на томе · {stamp(at)} · {size(value)}")
 
     def plot(self):
-        c = self.graph
-        c.delete("all")
-        w, h = c.winfo_width(), c.winfo_height()
-        if w < 100:
-            return
-        if not self.samples:
-            c.create_text(w / 2, h / 2, text="Здесь появится график свободного места", fill=MUTED)
-            return
-        vals = [value for _, value in self.samples]
-        lo, hi = min(vals), max(vals)
-        first, last = self.samples[0][0], self.samples[-1][0]
-        high_label, low_label = size(hi), size(lo)
-        if hi != lo and high_label == low_label:
-            low_label = f"−{size(hi-lo)} от макс."
-        left = max(self.chart_font.measure(s) for s in (high_label,low_label)) + px(c,18)
-        right, top, bottom = w - px(c,16), px(c,18), h - px(c,28)
-        self.axis = (left,right)
-        for y, label in [(top, high_label), (bottom, low_label)]:
-            c.create_text(left - px(c,8), y, text=label, anchor="e", fill=MUTED)
-            c.create_line(left, y, right, y, fill="#d9e4f2")
-        segments = []
-        for at, val in self.samples:
-            x = left + (at-first)/(last-first)*(right-left) if last != first else left
-            y = bottom - (val - lo) / (hi - lo) * (bottom - top) if hi != lo else (bottom + top) / 2
-            if not segments or at in self.gaps:
-                segments.append([])
-            segments[-1].append((x,y))
-        for line in segments:
-            if len(line) > 1:
-                c.create_polygon((line[0][0],bottom), *line, (line[-1][0],bottom), fill="#d4e6fc", outline="")
-                c.create_line(*line, fill=ACCENT, width=px(c,2))
-            x,y = line[-1]
-            radius = px(c,3)
-            c.create_oval(x-radius,y-radius,x+radius,y+radius,fill=ACCENT,outline="")
-        labels = [datetime.fromtimestamp(t).strftime("%H:%M:%S") if last-first < 60 else stamp(t) for t in (first,last)]
-        c.create_text(left, h - px(c,11), text=labels[0], anchor="w", fill=MUTED)
-        if labels[0] != labels[1] and right-left > sum(self.chart_font.measure(label) for label in labels):
-            c.create_text(right, h - px(c,11), text=labels[1], anchor="e", fill=MUTED)
+        self.axis = plot(self.graph, self.samples, self.gaps, self.chart_font)
 
     def move(self, kind, path):
         current = self.map_path if kind == "map" else self.change_path
@@ -807,7 +813,7 @@ class Window:
         self.files_page()
 
     def files_page(self):
-        self.file_scope_label.configure(text="Ветвь · " + self.file_scope)
+        self.file_scope_label.configure(text="Вся область" if self.file_scope == "." else "Ветвь · " + self.file_scope)
         self.scope_layout()
         self.diff_path.set("")
         prefix = self.file_scope + "/"
@@ -818,7 +824,7 @@ class Window:
             label = signed(b-a) if a is not None and b is not None else ("Есть только в конце" if a is None else "Есть только в начале")
             rows.append((Path(path).name, size(a) if a is not None else "—", size(b) if b is not None else "—",
                          label, str(self.root / path)))
-        fill(self.file_changes, rows)
+        fill(self.file_changes, rows, "Нет изменений в выборке" if self.has_pair else "Нет пары снимков для сравнения")
         if not self.has_pair:
             hint = "Для сравнения нужны два снимка в выбранном периоде."
         elif not rows:
@@ -836,7 +842,8 @@ class Window:
                 if self.skip_filter.get() in ("Все причины", skip_group(reason)):
                     locations.add(path)
                     rows.append((path, "Вся ветвь" if scope == "tree" else "Файлы папки", reason, count))
-        fill(self.hole_rows, rows)
+        empty = "Нет пропусков в этом снимке" if not holes else "Нет пропусков с выбранной причиной"
+        fill(self.hole_rows, rows, empty if self.snapshot else "Выберите период со снимками")
         summary = f"Последний снимок периода   ·   путей с пропусками: {len(locations)} из {len(holes)}   ·   случаев: {sum(r[-1] for r in rows)}"
         self.coverage_summary.configure(text=summary if self.snapshot else "За выбранный период нет снимка")
 
@@ -867,43 +874,12 @@ class Window:
         rows = [(key.rsplit("/", 1)[-1], size(val)) for key, val in self.map_items]
         if self.map_direct:
             rows.append(("Файлы непосредственно в папке", size(self.map_direct)))
-        fill(self.map_rows, rows)
+        fill(self.map_rows, rows, "Нет папок для этого режима" if self.snapshot else "Выберите период со снимками")
         self.paint_map()
 
     def paint_map(self):
-        c = self.canvas
-        c.delete("all")
-        self.tile_paths.clear()
-        items = [(key, val) for key, val in getattr(self, "map_items", []) if val > 0]
-        shown = items[:16]
-        rest = sum(val for _, val in items[16:])
-        if rest:
-            shown.append((None, rest))
-        if getattr(self, "map_direct", 0):
-            shown.append(("", self.map_direct))
-        w, h = c.winfo_width(), c.winfo_height()
-        if not shown:
-            c.create_text(w/2, h/2, fill=MUTED, text="Нет измеренного объёма для этого режима")
-        mode = self.map_mode.get()
-        palette = COLORS if mode == MAP_MODES[0] else (
-            ["#994b2d", "#a65932", "#884a36", "#a04c26"] if mode == MAP_MODES[1] else ["#326799", "#285887", "#254774", "#336b9f"])
-        for i, ((key, value), (x,y,tw,th)) in enumerate(tiles(shown, 0, 0, w, h)):
-            tag = f"tile{i}"
-            self.tile_paths[tag] = key
-            c.create_rectangle(x, y, x+tw, y+th, fill=palette[i % len(palette)], outline="white", width=2, tags=tag)
-            space = tw - px(c,14)
-            if self.chart_font.measure(size(value)) <= space and th >= 2*self.chart_font.metrics("linespace") + px(c,12):
-                label = key.rsplit("/", 1)[-1] if key else ("Другие папки" if key is None else "Файлы папки")
-                if self.chart_font.measure(label) > space:
-                    low, high = 0, len(label)
-                    while low < high:
-                        mid = (low+high+1)//2
-                        if self.chart_font.measure(label[:mid]+"…") <= space:
-                            low = mid
-                        else:
-                            high = mid-1
-                    label = label[:low]+"…"
-                c.create_text(x+px(c,7), y+px(c,6), text=label+"\n"+size(value), fill="white", anchor="nw", tags=tag)
+        self.tile_paths = paint_map(self.canvas, getattr(self, "map_items", []), getattr(self, "map_direct", 0),
+                                    self.map_mode.get(), self.chart_font)
 
     def click_map(self, event):
         # Text and rectangle share a tag. One binding lasts for the entire canvas.
@@ -917,7 +893,7 @@ class Window:
                 return
 
     def enter_map(self, event):
-        iid = self.map_rows.identify_row(event.y)
+        iid = self.map_rows.focus() if event.type == tk.EventType.KeyPress else self.map_rows.identify_row(event.y)
         if iid:
             index = self.map_rows.offset + self.map_rows.index(iid)
             if index < len(self.map_items):
@@ -928,7 +904,7 @@ class Window:
     def change_page(self):
         if self.change_path not in self.changes:
             self.change_path = "."
-        self.change_label.configure(text=f"Изменения папок   /   {self.change_path}")
+        self.change_label.configure(text="Изменения папок" if self.change_path == "." else "Изменения папок   /   " + self.change_path)
         self.change_nav_layout()
         self.changed_items = sorted(((key, self.changes[key]) for key in self.change_children.get(self.change_path, ())),
                                     key=lambda item: -abs(item[1][1] - item[1][0]))
@@ -936,10 +912,10 @@ class Window:
         a,b = self.direct.get(self.change_path, (0,0))
         if a != b:
             rows.append(("Файлы непосредственно в папке", size(a), size(b), signed(b-a)))
-        fill(self.change_rows, rows)
+        fill(self.change_rows, rows, "Нет изменений в этой ветви" if self.has_pair else "Нет пары снимков для сравнения")
 
     def enter_change(self, event):
-        iid = self.change_rows.identify_row(event.y)
+        iid = self.change_rows.focus() if event.type == tk.EventType.KeyPress else self.change_rows.identify_row(event.y)
         if iid:
             index = self.change_rows.offset + self.change_rows.index(iid)
             if index < len(self.changed_items):
