@@ -1,8 +1,10 @@
 import logging
+import stat
 import tempfile
 import threading
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from watcher.history import History, LOG, PROJECT, setup_log
@@ -87,3 +89,34 @@ class DiagnosticsTest(unittest.TestCase):
         self.assertEqual(checks.count(self.root / "folder"), 2)
         # Initial scope, each of the three visits and the final volume check.
         self.assertEqual(checks.count(self.root), 5)
+
+    def test_reused_parent_path_does_not_reuse_its_attributes(self):
+        parent = self.root / "folder"
+        child = parent / "child"
+        child.mkdir(parents=True)
+        original = Path.lstat
+        reads = 0
+
+        def recheck(path):
+            nonlocal reads
+            if path == parent:
+                reads += 1
+                if reads == 2:
+                    return SimpleNamespace(st_mode=stat.S_IFLNK)
+            self.assertNotEqual(path, child)
+            return original(path)
+
+        with patch.object(Path, "lstat", recheck):
+            result = scan(self.root, self.history.directory)
+        self.assertEqual(reads, 2)
+        self.assertEqual(result.holes, {"folder/child": {"tree:символическая ссылка": 1}})
+
+    def test_measurement_times_are_logged_without_paths(self):
+        setup_log(self.history.directory, "monitor")
+        (self.root / "sample").touch()
+        self.history.capture(self.root)
+        log = self.read("monitor")
+        for field in ("validation_s=", "listing_s=", "file_measure_s=", "attempts=1 ",
+                      "throttle_s=", "pack_s=", "store_s="):
+            self.assertIn(field, log)
+        self.assertNotIn(self.root.name, log)

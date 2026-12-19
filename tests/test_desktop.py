@@ -29,6 +29,32 @@ class MapAndPeriodTest(unittest.TestCase):
         self.ui.fetch_job.result(timeout=10)
         self.ui.fetch_job = None
 
+    def test_old_volume_snapshot_uses_original_time_range_and_warns_on_first_boundary(self):
+        ui = self.ui
+        ui.root = Path(self.root.anchor)
+        volume = str(ui.root.stat().st_dev)
+        now = time.time()
+        mib = 1024**2
+        for at in (now-600, now-60):
+            self.db.save(Snapshot(str(ui.root), volume, at-150, at, 800*mib,
+                                  folders={".": [0,0,0], "data": [200*mib,200*mib,1]}))
+        self.db.sample(ui.root, volume, now-700, 100*mib)
+        ui.period_settings = LAST_TWO, "", ""
+        with patch("watcher.desktop.volume_space", return_value=(1200*mib, 300*mib)):
+            ui.request()
+            ui.accept(ui.fetch_job.result(timeout=10))
+        self.assertIn("Начало", ui.quality.cget("text"))
+        self.assertIn("700.0 МиБ", ui.quality.cget("text"))
+        self.assertIn("Оценка", ui.map_help.cget("text"))
+        self.assertEqual(ui.unaccounted, 200*mib)
+        self.assertEqual(ui.map_rows.rows[-1][0], "Неучтённое пространство")
+        self.assertEqual(ui.map_direct, 0)
+        ui.move("map", "data")
+        self.assertEqual(ui.unaccounted, 0)
+        ui.map_mode.set("Прирост")
+        ui.move("map", ".")
+        self.assertEqual(ui.unaccounted, 0)
+
     def test_map_repaints_do_not_register_callbacks_and_clicks_use_current_tiles(self):
         ui, win = self.ui, self.win
         win.geometry("1100x780+16000+16000")

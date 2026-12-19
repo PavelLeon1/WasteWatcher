@@ -4,7 +4,7 @@ import unittest
 from unittest.mock import Mock
 
 from watcher.appearance import ACCENT
-from watcher.figures import MAP_MODES, paint_map, plot
+from watcher.figures import MAP_MODES, UNACCOUNTED, paint_map, plot
 from watcher.views import size
 
 
@@ -78,6 +78,15 @@ class HistoryFigureTest(unittest.TestCase):
 
 
 class FolderFigureTest(unittest.TestCase):
+    def test_volume_remainder_is_separate_from_folders_and_has_no_destination(self):
+        c, font = drawing(1400, 480)
+        paths = paint_map(c, [("folder", 300)], 100, MAP_MODES[0], font, 600)
+        self.assertIn(UNACCOUNTED, labels(c))
+        self.assertEqual(list(paths.values()), [None, "folder", ""])
+        self.assertIn(size(600), labels(c))
+        paths = paint_map(c, [("folder", 300)], 100, MAP_MODES[1], font, 600)
+        self.assertEqual(list(paths.values()), ["folder", ""])
+
     def test_paths_aggregate_and_direct_files_preserve_hit_tags(self):
         c, font = drawing(width=1200, height=400)
         items = [(f"folder-{i}", 100) for i in range(18)]

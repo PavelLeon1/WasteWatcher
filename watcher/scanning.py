@@ -9,7 +9,8 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from .platform_io import ChangedFile, ExcludedDirectory, checked_directory, file_measure, indirect_reason, space
+from .platform_io import (ChangedFile, ExcludedDirectory, check_directory_chain, checked_directory,
+                          file_measure, indirect_reason, space, volume_space)
 
 LOG = logging.getLogger("wastewatcher")
 MIB = 1024 ** 2
@@ -47,6 +48,7 @@ class BackgroundPace:
         self.wall = time.monotonic()
         self.cpu = time.thread_time()
         self.steps = 0
+        self.waited = 0.0
 
     def checkpoint(self):
         self.steps += 1
@@ -56,8 +58,11 @@ class BackgroundPace:
         if elapsed < 0.025:
             return
         delay = 4 * (time.thread_time() - self.cpu) - elapsed
-        if delay > 0 and self.stop.wait(min(0.2, delay)):
-            raise Cancelled()
+        if delay > 0:
+            start = time.perf_counter()
+            if self.stop.wait(min(0.2, delay)):
+                raise Cancelled()
+            self.waited += time.perf_counter() - start
         self.wall = time.monotonic()
         self.cpu = time.thread_time()
 
@@ -81,6 +86,9 @@ class Snapshot:
     single_index: str | None = None
     # One row per shared file: ID, allocation, then indices into folders.
     hard_links: list = field(default_factory=list)
+    capacity: int | None = None
+    free_min: int | None = None
+    free_max: int | None = None
 
     def data(self):
         return vars(self)
@@ -117,13 +125,20 @@ def scan(root, private_dir, cancelled=lambda: False, progress=lambda files, fold
         raise ValueError("Каталог данных WasteWatcher исключён из анализа.")
     volume = root_info.st_dev
     snap = Snapshot(str(root), str(volume), time.time())
-    pending = [(root, ".")]
+    low = high = space(root)
+    # Share immutable parent paths among siblings. Never cache lstat results.
+    pending = [(root, ".", tuple(reversed(root.parents)))]
+    private_parent = private_dir.parent
+    validation_s = listing_s = measure_s = 0.0
+    checked_parts = measured = 0
+    started = time.perf_counter()
     seen_links = {}
     singles = bytearray()
     count = 0
     biggest, candidates, recent = [], [], []
     deadline = time.monotonic()
     log_deadline = deadline + 30
+    space_deadline = deadline + 60
 
     def issue(key, scope, reason):
         kinds = snap.holes.setdefault(key, {})
@@ -140,12 +155,35 @@ def scan(root, private_dir, cancelled=lambda: False, progress=lambda files, fold
             return str(exc)
         return f"ошибка ОС ({getattr(exc, 'winerror', None) or exc.errno or '?'})"
 
+    def report():
+        nonlocal deadline, log_deadline, space_deadline, low, high
+        now = time.monotonic()
+        if now < deadline:
+            return
+        progress(count, len(snap.folders))
+        deadline = now + 0.4
+        if now >= space_deadline:
+            space_deadline = now + 60
+            try:
+                free = space(root)
+            except OSError as exc:
+                LOG.warning("scan space sample unavailable code=%s", getattr(exc, "winerror", None) or exc.errno)
+            else:
+                low, high = min(low, free), max(high, free)
+        if now >= log_deadline:
+            LOG.info("scan progress files=%d folders=%d pending=%d incomplete=%d",
+                     count, len(snap.folders), len(pending), len(snap.holes))
+            log_deadline = now + 30
+
     while pending:
         if pace:
             pace.checkpoint()
         if cancelled():
             raise Cancelled()
-        directory, key = pending.pop()
+        report()
+        directory, key, parents = pending.pop()
+        chain = (*parents, directory)
+        check_private = directory == private_parent
         parts = None
         folder_index = len(snap.folders)
         totals = snap.folders.setdefault(key, [0, 0, 0])
@@ -153,32 +191,37 @@ def scan(root, private_dir, cancelled=lambda: False, progress=lambda files, fold
             # Revalidate ancestors too. A queued directory may have been
             # replaced by a junction since it was first enumerated.
             try:
-                _, directory_info = checked_directory(directory)
+                stage = time.perf_counter()
+                directory_info = check_directory_chain(chain)
+                checked_parts += len(chain)
             except ExcludedDirectory as exc:
                 issue(key, "tree", exc.reason)
                 continue
             except ValueError:
                 issue(key, "tree", "путь изменился во время обхода")
                 continue
+            finally:
+                validation_s += time.perf_counter() - stage
             if directory_info.st_dev != volume:
                 issue(key, "tree", "другой том")
                 continue
+            stage = time.perf_counter()
             with os.scandir(directory) as entries:
-                for entry in entries:
+                listing_s += time.perf_counter() - stage
+                while True:
+                    stage = time.perf_counter()
+                    entry = next(entries, None)
+                    listing_s += time.perf_counter() - stage
+                    if entry is None:
+                        break
                     if pace:
                         pace.checkpoint()
                     if cancelled():
                         raise Cancelled()
-                    if time.monotonic() >= deadline:
-                        progress(count, len(snap.folders))
-                        deadline = time.monotonic() + 0.4
-                        if deadline >= log_deadline:
-                            LOG.info("scan progress files=%d folders=%d pending=%d incomplete=%d",
-                                     count, len(snap.folders), len(pending), len(snap.holes))
-                            log_deadline = deadline + 30
+                    report()
                     path = Path(entry.path)
                     child = entry.name if key == "." else key + "/" + entry.name
-                    if path == private_dir:
+                    if check_private and path == private_dir:
                         issue(child, "tree", "данные WasteWatcher")
                         continue
                     try:
@@ -195,15 +238,19 @@ def scan(root, private_dir, cancelled=lambda: False, progress=lambda files, fold
                             issue(key, "files", exclusion)
                         continue
                     if stat.S_ISDIR(info.st_mode):
-                        pending.append((path, child))
+                        pending.append((path, child, chain))
                         continue
                     if not stat.S_ISREG(info.st_mode):
                         continue
+                    measured += 1
+                    stage = time.perf_counter()
                     try:
                         logical, allocated, identity = file_measure(path, info)
                     except OSError as exc:
                         issue(key, "files", failure(exc))
                         continue
+                    finally:
+                        measure_s += time.perf_counter() - stage
                     bucket = totals
                     file_id, links = identity or (0, 1)
                     if links > 1:
@@ -235,9 +282,11 @@ def scan(root, private_dir, cancelled=lambda: False, progress=lambda files, fold
     if cancelled():
         raise Cancelled()
     _, final_info = checked_directory(root)
-    if final_info.st_dev != volume:
-        raise OSError("Во время сканирования сменился том")
-    snap.free = space(root)
+    if (final_info.st_dev, final_info.st_ino) != (volume, root_info.st_ino):
+        LOG.warning("scan discarded reason=root_identity_changed")
+        raise OSError("Во время сканирования сменился том или корневая папка")
+    snap.capacity, snap.free = volume_space(root)
+    snap.free_min, snap.free_max = min(low, snap.free), max(high, snap.free)
     snap.single_index = _encode_singles(singles)
     snap.hard_links = list(seen_links.values())
     snap.finished = time.time()
@@ -245,6 +294,10 @@ def scan(root, private_dir, cancelled=lambda: False, progress=lambda files, fold
     snap.candidates = sorted(candidates, reverse=True)
     snap.recent = [(path, allocated) for _, path, allocated in sorted(recent, reverse=True)]
     progress(count, len(snap.folders))
+    LOG.info("scan stages elapsed_s=%.3f validation_s=%.3f checked_parts=%d listing_s=%.3f "
+             "file_measure_s=%.3f attempts=%d throttle_s=%.3f",
+             time.perf_counter() - started, validation_s, checked_parts, listing_s,
+             measure_s, measured, getattr(pace, "waited", 0.0))
     LOG.info("scan complete files=%d folders=%d incomplete=%d shared_files=%d duration=%.2fs",
              count, len(snap.folders), len(snap.holes), len(seen_links), snap.finished - snap.started)
     return snap

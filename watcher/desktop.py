@@ -13,17 +13,17 @@ from tkinter import filedialog, font, messagebox, ttk
 
 from .appearance import (ACCENT, BG, INK, MUTED, NAV, SMALL, STRONG, SURFACE,
                          brand, decorate, flow, nav_button, px, scroll_page, show_full_cells)
-from .figures import MAP_MODES, paint_map, plot
+from .figures import MAP_MODES, UNACCOUNTED, paint_map, plot
 from .history import Busy, setup_log
 from .help_dialog import show_help
 from .monitor import set_startup, start_background, startup_commands, startup_value
-from .platform_io import checked_root, monitor_running, signal_monitor
+from .platform_io import checked_root, monitor_running, signal_monitor, volume_space
 from .recovery import log_failure
 from .scanning import Cancelled, LinkCoverage, subtree_sizes
 from .views import (LAST_HOUR, LAST_TWO, YESTERDAY, bounds, chart_points, child_index, comparison_index,
                     comparison_note, file_differences, file_kind, folder_changes, history_usage_summary,
                     link_notice, observation_status, observation_summary, observer_fresh, signed, size,
-                    skip_group, stamp)
+                    skip_group, snapshot_notice, stamp, volume_breakdown)
 
 
 def table(parent, columns, numeric=(), stretch=(0,)):
@@ -308,6 +308,8 @@ class Window:
         self.metric.pack(anchor="w")
         self.detail = ttk.Label(chart, style="Surface.TLabel")
         self.detail.pack(anchor="w", pady=(2, px(window, 7)))
+        self.quality = ttk.Label(chart, style="Surface.TLabel", font=SMALL, foreground="#85531E")
+        self.quality.pack(anchor="w")
         self.graph_title = ttk.Label(chart, text="Свободное место на томе", style="Surface.TLabel",
                                      foreground=INK, font=STRONG)
         self.graph_title.pack(anchor="w")
@@ -318,7 +320,7 @@ class Window:
         self.observed_period = ttk.Label(chart, style="Surface.TLabel", font=SMALL)
         self.observed_period.pack(anchor="w", pady=(3, 0))
         def wrap_chart(event):
-            for label in (self.metric, self.detail, self.graph_title, self.observed_period):
+            for label in (self.metric, self.detail, self.quality, self.graph_title, self.observed_period):
                 label.configure(wraplength=max(80, event.width - px(chart, 34)))
         chart.bind("<Configure>", wrap_chart)
         self.graph.bind("<Configure>", lambda e: self.plot())
@@ -590,7 +592,7 @@ class Window:
             except (sqlite3.Error, ValueError) as exc:
                 log_failure("refresh_history", exc)
                 message = "Не удалось прочитать историю. Программа повторит попытку."
-            update = (None, None, {}, {}, {}, {}, {}, {}, [])
+            update = (None, None, {}, {}, {}, {}, {}, {}, [], (0, ""), "")
             chart = ([], set(), message)
             usage = ("Статистика хранилища временно недоступна",)
             return revision, None, None, chart, update, state, usage, (registration, None, None, message)
@@ -615,6 +617,13 @@ class Window:
                 if (snap.finished != entry[1] or snap.volume != volume
                         or os.path.normcase(snap.root) != os.path.normcase(str(root))):
                     raise ValueError("Снимок изменился во время чтения.")
+                # The interval may start before the selected calendar period.
+                # Older snapshots only have the observer's minute readings.
+                readings = self.db.timeline(root, volume, snap.started, snap.finished)
+                values = [value for t, value in readings if t < snap.finished]
+                if values:
+                    values.extend(v for v in (snap.free, snap.free_min, snap.free_max) if v is not None)
+                    snap.free_min, snap.free_max = min(values), max(values)
                 return snap
 
             key = (index[0], index[-1], earlier) if index else ()
@@ -625,11 +634,21 @@ class Window:
                 coverage = LinkCoverage()
                 changes, direct, movement = folder_changes(earliest, latest, coverage=coverage) if earliest else ({},{},{})
                 sizes = subtree_sizes(latest) if latest else {}
-                baseline = (earliest.finished, earliest.free, link_notice(coverage), earlier) if earliest else None
+                baseline = (earliest.finished, earliest.free, link_notice(coverage), earlier,
+                            earliest.capacity) if earliest else None
+                capacity = None
+                if latest and latest.capacity is None and root == Path(root.anchor):
+                    try:
+                        capacity = volume_space(root)[0]
+                    except OSError as exc:
+                        log_failure("legacy_capacity", exc)
+                breakdown = volume_breakdown(latest, sizes.get(".", 0), capacity) if latest else (0, "")
+                quality = snapshot_notice(earliest, latest) if latest else ""
                 files = file_differences(earliest, latest) if earliest else []
                 # Tk needs the index and displayed details, not 100k+ per-directory stat lists.
                 display = replace(latest, folders={}, recent=[], single_index=None, hard_links=[]) if latest else None
-                update = (display, baseline, sizes, child_index(sizes), changes, direct, movement, child_index(movement), files)
+                update = (display, baseline, sizes, child_index(sizes), changes, direct, movement,
+                          child_index(movement), files, breakdown, quality)
             # Other areas can change the total without changing this period's endpoints.
             usage = None
             if usage_due or update is not None:
@@ -685,7 +704,8 @@ class Window:
             return
         self.cache_key = key
         (latest, first, self.sizes, self.folder_children, self.changes, self.direct,
-         self.movement, self.change_children, self.file_rows) = update
+         self.movement, self.change_children, self.file_rows, self.breakdown, quality) = update
+        self.quality.configure(text=quality)
         self.has_pair = first is not None
         self.history_map.configure(state="normal" if self.movement else "disabled")
         for button in self.mode_buttons[1:]:
@@ -703,6 +723,8 @@ class Window:
             self.detail.configure(text=f"{detail} Для сравнения за более длинный интервал выберите «{LAST_TWO}».")
         if first:
             change = first[1] - latest.free
+            if latest.capacity is not None and first[4] is not None:
+                change += latest.capacity - first[4]
             explained = sum(new - old for old, new in self.direct.values())
             self.metric.configure(text=f"Изменение занятого места на томе   {signed(change)}")
             self.detail.configure(text=comparison_note(first[0], latest.finished, first[3]) + "\n"
@@ -849,6 +871,7 @@ class Window:
 
     def map_page(self):
         mode = self.map_mode.get()
+        self.unaccounted = 0
         delta = mode != MAP_MODES[0]
         if self.map_path not in (self.movement if delta else self.sizes):
             self.map_path = "."
@@ -864,6 +887,13 @@ class Window:
             total = self.sizes.get(self.map_path, 0)
             self.map_direct = total - sum(value for _, value in items)
             help_text = "Площадь показывает занятое место в последнем снимке. Щёлкните прямоугольник, чтобы раскрыть папку."
+            if self.map_path == "." and self.snapshot:
+                self.unaccounted, summary = self.breakdown
+                total += self.unaccounted
+                if summary:
+                    help_text = summary
+                    if self.unaccounted:
+                        help_text += " Жёлтым показан остаток, который нельзя отнести к конкретной папке."
         if not self.has_pair:
             help_text += " Для отображения изменений нужны два снимка в выбранном периоде."
         self.map_help.configure(text=help_text)
@@ -874,12 +904,14 @@ class Window:
         rows = [(key.rsplit("/", 1)[-1], size(val)) for key, val in self.map_items]
         if self.map_direct:
             rows.append(("Файлы непосредственно в папке", size(self.map_direct)))
+        if self.unaccounted:
+            rows.append((UNACCOUNTED, size(self.unaccounted)))
         fill(self.map_rows, rows, "Нет папок для этого режима" if self.snapshot else "Выберите период со снимками")
         self.paint_map()
 
     def paint_map(self):
         self.tile_paths = paint_map(self.canvas, getattr(self, "map_items", []), getattr(self, "map_direct", 0),
-                                    self.map_mode.get(), self.chart_font)
+                                    self.map_mode.get(), self.chart_font, getattr(self, "unaccounted", 0))
 
     def click_map(self, event):
         # Text and rectangle share a tag. One binding lasts for the entire canvas.
@@ -898,7 +930,7 @@ class Window:
             index = self.map_rows.offset + self.map_rows.index(iid)
             if index < len(self.map_items):
                 self.move("map", self.map_items[index][0])
-            elif self.has_pair:
+            elif self.has_pair and self.map_direct and index == len(self.map_items):
                 self.show_map_files()
 
     def change_page(self):

@@ -3,8 +3,9 @@ import time
 from datetime import datetime, timedelta
 from itertools import pairwise
 from math import nextafter
-from pathlib import PureWindowsPath
+from pathlib import Path, PureWindowsPath
 
+from .drops import DROP, GAP, DropWindow
 from .platform_io import INDIRECT_REASONS
 from .scanning import ancestors, comparable_folders
 
@@ -104,6 +105,44 @@ def size(value):
 
 def signed(value):
     return ("+" if value > 0 else "") + size(value)
+
+
+def volume_breakdown(snap, measured, current_capacity=None):
+    """Only a whole-volume root can be compared with the volume's used bytes."""
+    root = Path(snap.root)
+    if not root.anchor or root != Path(root.anchor):
+        return 0, ""
+    estimated = snap.capacity is None
+    capacity = current_capacity if estimated else snap.capacity
+    if capacity is None or not 0 <= snap.free <= capacity:
+        return 0, "Нет данных для расчёта занятого места на томе."
+    used = capacity - snap.free
+    note = " Оценка по сегодняшней ёмкости тома." if estimated else ""
+    if measured > used:
+        return 0, (f"Сумма папок превышает занятое место на {size(measured-used)}. "
+                   "Во время обхода данные могли измениться." + note)
+    share = f" ({100 * measured / used:.1f} %)" if used else ""
+    return used - measured, f"Учтено {size(measured)} из {size(used)}{share}." + note
+
+
+def snapshot_notice(before, after):
+    """Describe the evidence at each boundary without assigning a confidence score."""
+    notes = []
+    for label, snap in (("Начало", before), ("Конец" if before else "Снимок", after)):
+        if not snap:
+            continue
+        parts = []
+        if snap.free_min is None or snap.free_max is None:
+            parts.append("мало замеров для оценки колебаний")
+        elif snap.free_max - snap.free_min >= DROP:
+            parts.append(f"размах свободного места на томе за обход {size(snap.free_max - snap.free_min)}")
+        if snap.holes:
+            parts.append(f"путей с пропусками — {len(snap.holes)}")
+        if parts:
+            notes.append(f"{label} · " + ", ".join(parts) + ".")
+    if notes:
+        return "Точность ограничена. " + " ".join(notes)
+    return "При обходе не выявлено пропусков или резких колебаний свободного места."
 
 
 def link_notice(coverage):
@@ -293,8 +332,17 @@ def observation_summary(points, boot=None):
     interval = None
     gap_loss = 0
     gap_interval = None
+    drops = DropWindow()
+    events = recoveries = 0
+    if points:
+        drops.observe(*points[0])
     for (start, before), (end, after) in pairwise(points):
-        if end - start > 180:
+        new, returned = drops.observe(end, after)
+        if new:
+            events += 1
+        if returned:
+            recoveries += 1
+        if end - start > GAP:
             gaps.add(end)
             if before - after > gap_loss:
                 gap_loss = before - after
@@ -305,6 +353,9 @@ def observation_summary(points, boot=None):
     if interval:
         first, last = (datetime.fromtimestamp(t).strftime("%d.%m %H:%M:%S") for t in interval)
         notes.append(f"Наибольшее снижение между замерами с интервалом до 3 минут — {size(largest_drop)} ({first} — {last}).")
+    if events:
+        notes.append(f"Снижений на {size(DROP).replace('.0 ', ' ')} и более за 5 минут — {events}. "
+                     f"Возврат хотя бы 90 % за следующие 5 минут отмечен в {recoveries} из {events} случаев.")
     if gap_interval:
         notes.append(f"За перерыв с {stamp(gap_interval[0])} по {stamp(gap_interval[1])} свободного места "
                      f"стало меньше на {size(gap_loss)}. Точное время изменения неизвестно.")
@@ -324,7 +375,7 @@ def chart_points(points, width=720):
     result = []
     for at, value in points:
         x = int((at - left) * scale)
-        if bucket and (previous_x != x or at - bucket[-1][0] > 180):
+        if bucket and (previous_x != x or at - bucket[-1][0] > GAP):
             result.extend(sorted({bucket[0], bucket[-1], min(bucket, key=lambda p: p[1]), max(bucket, key=lambda p: p[1])}))
             bucket = []
         previous_x = x

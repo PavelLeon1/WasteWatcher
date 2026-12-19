@@ -9,17 +9,17 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from pathlib import Path
 
+from .drops import DROP, DropWindow
 from .history import Busy, PROJECT, exclusive, prepare, setup_log
 from .platform_io import ChangeSignal, background_priority, checked_directory, monitor_stop, space
 from .recovery import error_code, log_failure, offline, retry, storage_full
-from .scanning import BackgroundPace, Cancelled, MIB
+from .scanning import BackgroundPace, Cancelled
 from .storage import history_location, open_location, remembered, settings_dir
 
 LOG = logging.getLogger("wastewatcher")
 POLL_SECONDS = 60
 FULL_INTERVAL = 3600
 MIN_SCAN_INTERVAL = 300
-DROP = 512 * MIB
 LOGIN_DELAY = 120
 
 
@@ -100,8 +100,8 @@ def _monitor(history, path, stop, login):
         with history.connection() as db:
             db.execute("UPDATE monitor SET beat=? WHERE id=1", (time.time(),))
 
-    def store(stage, operation, *args, reopen_once=False):
-        return retry(stop, stage, operation, *args, recover_storage=True, reopen_once=reopen_once)
+    def store(stage, operation, *args):
+        return retry(stop, stage, operation, *args, recover_storage=True, reopen_once=True)
 
     def note(message):
         try:
@@ -130,6 +130,8 @@ def _monitor(history, path, stop, login):
         worker = ThreadPoolExecutor(max_workers=1)
         signal, job = None, None
         volume = None
+        drops = DropWindow()
+        pending_drop = None
         last, next_poll, baseline = -float("inf"), 0, 0
         next_heartbeat = 0
         target_delay = 1
@@ -142,7 +144,7 @@ def _monitor(history, path, stop, login):
                 note("первый обход через 2 минуты после запуска")
             LOG.info("monitor started poll=%d interval=%d drop=%d", POLL_SECONDS, FULL_INTERVAL, DROP)
             while not stop.is_set():
-                state = store("state", history.monitor_state, reopen_once=True)
+                state = store("state", history.monitor_state)
                 if state is None:
                     # An interrupted storage operation may have rolled back
                     # the registration. Do not mistake it for a stop signal.
@@ -205,7 +207,20 @@ def _monitor(history, path, stop, login):
                             signal = None if history.directory.is_relative_to(root) else ChangeSignal(root)
                             last, changed = -float("inf"), False
                             volume = current
+                            drops = DropWindow()
+                            pending_drop = None
                         target_delay = 1
+                        new_drop, returned = drops.observe(now, free)
+                        if new_drop:
+                            LOG.info("space drop bytes=%d interval_s=%.1f scanning=%d",
+                                     new_drop.loss, now - new_drop.start, job is not None)
+                            if job is None:
+                                pending_drop = new_drop
+                        if returned:
+                            LOG.info("space recovered loss_bytes=%d elapsed_s=%.1f",
+                                     returned.loss, now - returned.detected)
+                        if pending_drop is not drops.active:
+                            pending_drop = None
                         try:
                             store("sample", history.sample, root, str(current[0]), time.time(), free)
                         except (sqlite3.DatabaseError, OSError) as exc:
@@ -214,7 +229,11 @@ def _monitor(history, path, stop, login):
                             log_failure("sample", exc)
                             note("хранилище заполнено, повтор при следующем опросе")
                             # A new snapshot can free space that a sample alone cannot.
-                        if job is None and now >= scan_after and due(now, last, baseline, free, changed):
+                        rapid = pending_drop is not None and pending_drop.before - free >= DROP
+                        if job is None and now >= scan_after and due(now, last, baseline, free, changed or rapid):
+                            if rapid:
+                                LOG.info("scan triggered by rapid drop bytes=%d", pending_drop.before - free)
+                            pending_drop = None
                             last, changed, baseline = now, False, free
                             note("сканирование")
                             job = worker.submit(background_capture, history, root, stop)

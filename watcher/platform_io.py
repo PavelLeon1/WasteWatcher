@@ -88,16 +88,22 @@ def checked_root(path):
 def checked_directory(path):
     """Return the validated path and the leaf metadata from this check only."""
     root = Path(os.path.abspath(path))
+    return root, check_directory_chain((*reversed(root.parents), root))
+
+
+def check_directory_chain(chain):
+    """Recheck a full chain of absolute paths, from the drive to the leaf."""
+    root = chain[-1]
     if os.name == "nt" and (root.drive.startswith("\\") or len(root.drive) != 2):
         raise ValueError("Выберите каталог на локальном диске.")
     if os.name == "nt" and drive_type(root.anchor) == 4:  # DRIVE_REMOTE
         raise ValueError("Сетевые диски исключены из локального наблюдения.")
-    for part in (*reversed(root.parents), root):
+    for part in chain:
         info = part.lstat()
         reason = indirect_reason(info, path=part)
         if reason or not stat.S_ISDIR(info.st_mode):
             raise ExcludedDirectory(part, reason or "не каталог")
-    return root, info
+    return info
 
 
 if os.name == "nt":
@@ -267,14 +273,19 @@ def file_measure(path, info):
         close(handle)
 
 
-def space(root):
+def volume_space(root):
+    """Total and free bytes from the same observation."""
     if os.name != "nt":
         stats = os.statvfs(root)
-        return stats.f_bfree * stats.f_frsize
-    free = ct.c_ulonglong()
-    if not disk_space(str(root), None, None, ct.byref(free)):
+        return stats.f_blocks * stats.f_frsize, stats.f_bfree * stats.f_frsize
+    total, free = ct.c_ulonglong(), ct.c_ulonglong()
+    if not disk_space(str(root), None, ct.byref(total), ct.byref(free)):
         raise ct.WinError(ct.get_last_error())
-    return free.value
+    return total.value, free.value
+
+
+def space(root):
+    return volume_space(root)[1]
 
 
 class ChangeSignal:

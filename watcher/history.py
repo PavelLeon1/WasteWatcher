@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .platform_io import checked_directory, checked_root, indirect, signal_monitor
-from .recovery import StorageOffline, retry, storage_full, transient
+from .recovery import StorageOffline, error_code, offline, retry, sqlite_reopen, storage_full, transient
 from .retention import HOUR, LIFETIME, Record, prune_ids
 from .scanning import MIB, Cancelled, Snapshot, scan
 
@@ -39,6 +39,10 @@ class HistoryUsage:
 
 class _PagePressure(Exception):
     """Internal rollback signal for an INSERT at the SQLite page limit."""
+
+
+class UnconfirmedWrite(sqlite3.DatabaseError):
+    """SQLite may have committed the measurement. Never insert it again."""
 
 
 class Busy(Exception):
@@ -259,6 +263,7 @@ class History:
         # constraint for a snapshot that cannot otherwise be saved.
         reclaim = 0
         for attempt in range(3):
+            committing = False
             try:
                 with self.connection() as db:
                     if sample is None:
@@ -273,7 +278,15 @@ class History:
                         self._thin(db, at, incoming)
                     if sample is not None:
                         self._insert(db, sample, incoming, body, attempt, reclaim)
+                        committing = True
                 break
+            except (sqlite3.DatabaseError, OSError, StorageOffline) as exc:
+                # Exiting connection() commits and closes. An I/O failure
+                # here cannot distinguish a rollback from a lost response.
+                if committing and (sqlite_reopen(exc) or offline(exc)):
+                    LOG.error("unconfirmed write stage=commit code=%s", error_code(exc))
+                    raise UnconfirmedWrite("Не удалось подтвердить запись замера.") from exc
+                raise
             except _PagePressure as exc:
                 reclaim = exc.args[0]
                 LOG.warning("history page quota tight; retrying with reduced detail attempt=%d", attempt+1)
@@ -325,12 +338,16 @@ class History:
 
     def save(self, snap, *, stop=None):
         target = os.path.normcase(snap.root)
+        started = time.perf_counter()
         body = zlib.compress(json.dumps(snap.data(), ensure_ascii=True, separators=(",", ":")).encode(), 3)
+        packed = time.perf_counter()
         if stop is None:
             self._store(snap, target, body)
         else:
-            retry(stop, "snapshot", self._store, snap, target, body)
-        LOG.info("snapshot saved bytes=%d", len(body))
+            retry(stop, "snapshot", self._store, snap, target, body,
+                  recover_storage=True, reopen_once=True)
+        LOG.info("snapshot saved bytes=%d pack_s=%.3f store_s=%.3f",
+                 len(body), packed - started, time.perf_counter() - packed)
 
     def _store(self, snap, target, body):
         now = snap.finished

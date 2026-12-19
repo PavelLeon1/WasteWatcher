@@ -4,12 +4,13 @@ import tempfile
 import threading
 import time
 import unittest
+from contextlib import contextmanager
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import Mock, patch
 
 from watcher import storage
-from watcher.history import History, PROJECT
+from watcher.history import History, PROJECT, UnconfirmedWrite
 from watcher.monitor import background_capture, monitor
 from watcher.platform_io import monitor_running, monitor_stop, signal_monitor
 from watcher.recovery import StorageOffline, retry, transient
@@ -262,6 +263,54 @@ class RecoveryTests(unittest.TestCase):
                 monitor(self.history, self.root, self.stop, login=True)
         sample.assert_called_once()
         self.assertIsNone(self.history.monitor_state())
+
+    def test_sample_reopens_after_one_cantopen_without_a_duplicate(self):
+        attempts = []
+        real_sample = self.history.sample
+
+        def sample(*args):
+            attempts.append(args)
+            if len(attempts) == 1:
+                raise sqlite3.OperationalError("unable to open database file")
+            real_sample(*args)
+            self.stop.set()
+
+        with patch.object(self.history, "sample", sample), self.assertLogs("wastewatcher") as logs:
+            monitor(self.history, self.root, self.stop, login=True)
+        self.assertEqual(len(attempts), 2)
+        self.assertEqual(attempts[0], attempts[1])
+        self.assertIn("recovered stage=sample", str(logs.output))
+        self.assertEqual(self.history.timeline(self.root, attempts[0][1], 0, time.time()), [attempts[0][2:]])
+
+    def test_snapshot_retries_open_once_but_does_not_repeat_an_uncertain_commit(self):
+        from watcher.history import scan
+        connect = self.history.connection
+        for committed in (False, True):
+            attempts = []
+
+            @contextmanager
+            def failing():
+                attempts.append(1)
+                if len(attempts) == 1 and not committed:
+                    raise sqlite3.OperationalError("unable to open database file")
+                with connect() as db:
+                    yield db
+                if len(attempts) == 1:
+                    raise sqlite3.OperationalError("disk I/O error")
+
+            with (patch.object(self.history, "connection", failing),
+                  patch("watcher.history.scan", wraps=scan) as scans,
+                  patch.object(self.stop, "wait", return_value=False), self.assertLogs("wastewatcher")):
+                if committed:
+                    with self.assertRaises(UnconfirmedWrite):
+                        background_capture(self.history, self.root, self.stop)
+                else:
+                    background_capture(self.history, self.root, self.stop)
+            self.assertEqual(len(attempts), 1 if committed else 2)
+            self.assertEqual(scans.call_count, 1)
+            with connect() as db:
+                for table in ("snaps", "samples"):
+                    self.assertEqual(db.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0], 1 + committed)
 
     @unittest.skipUnless(os.name == "nt", "Windows session event")
     def test_stop_is_scoped_and_released_even_without_storage(self):

@@ -5,6 +5,8 @@ from .appearance import ACCENT, INK, LINE, MUTED, SURFACE, TINT, px
 from .views import size, stamp, tiles
 
 MAP_MODES = ("Занято сейчас", "Прирост", "Уменьшение")
+UNACCOUNTED = "Неучтённое пространство"
+_REMAINDER = object()
 
 # Strongest contrast for the largest folders. Colour isn't the only cue for changes.
 _PALETTES = {
@@ -118,7 +120,7 @@ def _fit(text, font, width):
     return text[:low] + "…" if low else ""
 
 
-def paint_map(canvas, map_items, map_direct, mode, chart_font):
+def paint_map(canvas, map_items, map_direct, mode, chart_font, unaccounted=0):
     """Preserve hit tags on both labels and rectangles, including the two special tiles."""
     c = canvas
     c.delete("all")
@@ -128,6 +130,9 @@ def paint_map(canvas, map_items, map_direct, mode, chart_font):
         shown.append((None, sum(value for _, value in items[16:])))
     if map_direct > 0:
         shown.append(("", map_direct))
+    if mode == MAP_MODES[0] and unaccounted > 0:
+        shown.insert(0, (_REMAINDER, unaccounted))
+        shown.sort(key=lambda item: -item[1])
     w, h = c.winfo_width(), c.winfo_height()
     if not shown:
         c.create_text(w/2, h/2, fill=MUTED, text="Нет измеренного объёма для этого режима",
@@ -145,8 +150,10 @@ def paint_map(canvas, map_items, map_direct, mode, chart_font):
     paths = {}
     for i, ((key, value), (x, y, tw, th)) in enumerate(tiles(shown, 0, 0, w, h)):
         tag = f"tile{i}"
-        paths[tag] = key
-        if not key:
+        paths[tag] = None if key is _REMAINDER else key
+        if key is _REMAINDER:
+            bg, fg = "#F5D9A5", "#573911"
+        elif not key:
             bg, fg = "#E1E9EB", INK
         elif i < len(dark):
             bg, fg = dark[i], SURFACE
@@ -157,7 +164,10 @@ def paint_map(canvas, map_items, map_direct, mode, chart_font):
         space = tw - 2*pad_x
         if th < title_h + 2*pad_y or space < heading.measure("…"):
             continue
-        name = key.rsplit("/", 1)[-1] if key else ("Другие папки" if key is None else "Файлы папки")
+        if key is _REMAINDER:
+            name = UNACCOUNTED
+        else:
+            name = key.rsplit("/", 1)[-1] if key else ("Другие папки" if key is None else "Файлы папки")
         label = _fit(" ".join(name.splitlines()), heading, space)
         amount = sign + size(value)
         if label:

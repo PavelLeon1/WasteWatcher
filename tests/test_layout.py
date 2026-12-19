@@ -25,6 +25,8 @@ class LayoutTest(unittest.TestCase):
                 with self.subTest(dpi=scaling):
                     win = tk.Tk()
                     win.withdraw()
+                    # The off-screen high-DPI cases can exceed the physical monitor.
+                    win.maxsize(3000, 2400)
                     win.tk.call("tk", "scaling", scaling/72)
                     ui = Window(win, History(base / "data"), target)
                     try:

@@ -56,13 +56,14 @@ def transient(exc, startup):
     return startup and offline(exc)
 
 
-def _sqlite_reopen(exc):
+def sqlite_reopen(exc):
     if not isinstance(exc, sqlite3.DatabaseError):
         return False
     code = getattr(exc, "sqlite_errorcode", None)
     if code is not None:
         return (code & 255) in (sqlite3.SQLITE_IOERR, sqlite3.SQLITE_CANTOPEN)
     return str(exc).lower() in ("disk i/o error", "unable to open database file")
+
 
 def retry(stop, stage, operation, *args, startup=False, recover_storage=False, reopen_once=False):
     """Call a complete operation with fresh handles on each attempt."""
@@ -76,7 +77,7 @@ def retry(stop, stage, operation, *args, startup=False, recover_storage=False, r
             unavailable = offline(exc)
             # If the directory is already back, SQLite may still report one
             # failed handle. Retry it once on a fresh connection, not forever.
-            reopen = reopen_once and not reopen_used and _sqlite_reopen(exc)
+            reopen = reopen_once and not reopen_used and sqlite_reopen(exc)
             if not transient(exc, startup) and not (recover_storage and unavailable) and not reopen:
                 raise
             reopen_used |= reopen
