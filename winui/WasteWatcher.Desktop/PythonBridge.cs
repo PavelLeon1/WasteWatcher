@@ -1,0 +1,144 @@
+using System.Diagnostics;
+using System.Text;
+using System.Text.Json;
+
+namespace WasteWatcher.Desktop;
+
+internal sealed class ExpiredSelectionException : Exception
+{
+}
+
+internal static class PythonBridge
+{
+    private static readonly JsonSerializerOptions _json = new(JsonSerializerDefaults.Web);
+
+    public static string ProjectRoot()
+    {
+        // Для разработки используем только интерпретатор из этого проекта.
+        DirectoryInfo? project = new(AppContext.BaseDirectory);
+        while (project is not null && !File.Exists(Path.Combine(project.FullName, "WasteWatcher.Desktop.csproj")))
+        {
+            project = project.Parent;
+        }
+
+        return project?.Parent?.Parent?.FullName ?? throw new DirectoryNotFoundException();
+    }
+
+    public static async Task<Dashboard?> ReadAsync(string? snapshot, string? compare, CancellationToken cancellation)
+    {
+        return (await RequestAsync(snapshot, compare, null, cancellation)).Data;
+    }
+
+    public static async Task<DiskReport[]> SaveAsync(string volume, JsonElement report, CancellationToken cancellation)
+    {
+        string payload = JsonSerializer.Serialize(new
+        {
+            volume,
+            report
+        });
+        var result = await RequestAsync(null, null, payload, cancellation);
+        return result.Reports ?? throw new InvalidDataException();
+    }
+
+    private static async Task<BridgeResponse> RequestAsync(string? snapshot, string? compare,
+        string? payload, CancellationToken cancellation)
+    {
+        string root = ProjectRoot();
+        string python = Path.Combine(root, ".venv", "Scripts", "python.exe");
+        if (!File.Exists(python) || !File.Exists(Path.Combine(root, "watcher", "winui_bridge.py")))
+        {
+            throw new FileNotFoundException();
+        }
+
+        ProcessStartInfo start = new(python)
+        {
+            WorkingDirectory = root,
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            RedirectStandardInput = payload is not null,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            StandardOutputEncoding = Encoding.UTF8,
+            ArgumentList = { "-E", "-s", "-X", "utf8", "-m", "watcher.winui_bridge" }
+        };
+
+        if (payload is not null)
+        {
+            start.ArgumentList.Add("--save-diagnostic");
+        }
+
+        if (snapshot is not null)
+        {
+            start.ArgumentList.Add("--snapshot");
+            start.ArgumentList.Add(snapshot);
+        }
+
+        if (compare is not null)
+        {
+            start.ArgumentList.Add("--compare");
+            start.ArgumentList.Add(compare);
+        }
+
+        string[] args = Environment.GetCommandLineArgs();
+        if (args is [_, "--directory", ..])
+        {
+            if (args.Length != 3 || !Path.IsPathFullyQualified(args[2]))
+            {
+                throw new InvalidDataException();
+            }
+
+            start.ArgumentList.Add("--directory");
+            start.ArgumentList.Add(args[2]);
+        }
+
+        using Process process = Process.Start(start) ?? throw new InvalidOperationException();
+        using var limit = CancellationTokenSource.CreateLinkedTokenSource(cancellation);
+        limit.CancelAfter(TimeSpan.FromSeconds(45));
+        try
+        {
+            Task<string> output = process.StandardOutput.ReadToEndAsync(limit.Token);
+            Task<string> errors = process.StandardError.ReadToEndAsync(limit.Token);
+            if (payload is not null)
+            {
+                await process.StandardInput.BaseStream.WriteAsync(Encoding.UTF8.GetBytes(payload), limit.Token);
+                process.StandardInput.Close();
+            }
+
+            await process.WaitForExitAsync(limit.Token).ConfigureAwait(false);
+            await Task.WhenAll(output, errors).ConfigureAwait(false);
+            // Сохраняем только сводные показатели, без путей и текста исключений.
+            string metric = errors.Result.Trim();
+            if (metric.StartsWith("read_ms=", StringComparison.Ordinal) && int.TryParse(metric[8..], out int elapsed))
+            {
+                Debug.WriteLine($"Python read: {elapsed} ms");
+            }
+
+            if (process.ExitCode == 3 && metric == "history_error=ExpiredSelection")
+            {
+                throw new ExpiredSelectionException();
+            }
+
+            if (process.ExitCode != 0)
+            {
+                throw new InvalidDataException();
+            }
+
+            var response = JsonSerializer.Deserialize<BridgeResponse>(await output, _json);
+            if (response is not { Version: 1 })
+            {
+                throw new InvalidDataException();
+            }
+
+            return response;
+        }
+        catch (OperationCanceledException)
+        {
+            if (!process.HasExited)
+            {
+                process.Kill();
+            }
+
+            throw;
+        }
+    }
+}

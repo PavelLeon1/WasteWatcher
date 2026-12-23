@@ -9,6 +9,11 @@
 # ------------------------------------------------------------
 .wastewatcher/
 /.wastewatcher-settings/
+/winui/**/bin/
+/winui/**/obj/
+/winui/**/.vs/
+/winui/**/*.user
+/.vs/
 *.html
 *.json
 *.log

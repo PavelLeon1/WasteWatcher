@@ -7,6 +7,7 @@ from .views import size, stamp, tiles
 MAP_MODES = ("Занято сейчас", "Прирост", "Уменьшение")
 UNACCOUNTED = "Неучтённое пространство"
 _REMAINDER = object()
+_EXTRA = object()
 
 # Strongest contrast for the largest folders. Colour isn't the only cue for changes.
 _PALETTES = {
@@ -120,8 +121,8 @@ def _fit(text, font, width):
     return text[:low] + "…" if low else ""
 
 
-def paint_map(canvas, map_items, map_direct, mode, chart_font, unaccounted=0):
-    """Preserve hit tags on both labels and rectangles, including the two special tiles."""
+def paint_map(canvas, map_items, map_direct, mode, chart_font, unaccounted=0, additional=0):
+    """Keep non-folder tiles out of navigation."""
     c = canvas
     c.delete("all")
     items = [(path, value) for path, value in map_items if value > 0]
@@ -130,8 +131,11 @@ def paint_map(canvas, map_items, map_direct, mode, chart_font, unaccounted=0):
         shown.append((None, sum(value for _, value in items[16:])))
     if map_direct > 0:
         shown.append(("", map_direct))
-    if mode == MAP_MODES[0] and unaccounted > 0:
-        shown.insert(0, (_REMAINDER, unaccounted))
+    if mode == MAP_MODES[0] and (unaccounted or additional):
+        if unaccounted:
+            shown.insert(0, (_REMAINDER, unaccounted))
+        if additional:
+            shown.insert(0, (_EXTRA, additional))
         shown.sort(key=lambda item: -item[1])
     w, h = c.winfo_width(), c.winfo_height()
     if not shown:
@@ -150,9 +154,11 @@ def paint_map(canvas, map_items, map_direct, mode, chart_font, unaccounted=0):
     paths = {}
     for i, ((key, value), (x, y, tw, th)) in enumerate(tiles(shown, 0, 0, w, h)):
         tag = f"tile{i}"
-        paths[tag] = None if key is _REMAINDER else key
+        paths[tag] = None if key in (_REMAINDER, _EXTRA) else key
         if key is _REMAINDER:
             bg, fg = "#F5D9A5", "#573911"
+        elif key is _EXTRA:
+            bg, fg = "#DCD7F4", "#372C68"
         elif not key:
             bg, fg = "#E1E9EB", INK
         elif i < len(dark):
@@ -165,7 +171,11 @@ def paint_map(canvas, map_items, map_direct, mode, chart_font, unaccounted=0):
         if th < title_h + 2*pad_y or space < heading.measure("…"):
             continue
         if key is _REMAINDER:
-            name = UNACCOUNTED
+            name = UNACCOUNTED if heading.measure(UNACCOUNTED) <= space else "Остаток"
+        elif key is _EXTRA:
+            name = "Дополнительно учтено"
+            if heading.measure(name) > space:
+                name = "Учтено отдельно"
         else:
             name = key.rsplit("/", 1)[-1] if key else ("Другие папки" if key is None else "Файлы папки")
         label = _fit(" ".join(name.splitlines()), heading, space)

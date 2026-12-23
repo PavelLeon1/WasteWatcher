@@ -1,0 +1,7 @@
+<Solution>
+  <Configurations>
+    <Platform Name="x64" />
+  </Configurations>
+  <Project Path="WasteWatcher.Desktop/WasteWatcher.Desktop.csproj" />
+  <Project Path="WasteWatcher.Diagnostics/WasteWatcher.Diagnostics.csproj" />
+</Solution>

@@ -9,12 +9,14 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from . import accounting
 from .platform_io import (ChangedFile, ExcludedDirectory, check_directory_chain, checked_directory,
                           file_measure, indirect_reason, space, volume_space)
 
 LOG = logging.getLogger("wastewatcher")
 MIB = 1024 ** 2
 SHARED = "<файлы с несколькими жёсткими ссылками>"
+APP_ROOT = "program files/windowsapps"
 SINGLE = struct.Struct("<QQ")  # file ID and allocation, in folder traversal order
 
 
@@ -89,6 +91,10 @@ class Snapshot:
     capacity: int | None = None
     free_min: int | None = None
     free_max: int | None = None
+    # Whole-volume evidence only. Never enters the per-folder change index.
+    extra_allocations: dict = field(default_factory=dict)
+    package_bytes: int = 0  # Subset of folders, including links seen only in registered packages.
+    diagnostic: dict = field(default_factory=dict)
 
     def data(self):
         return vars(self)
@@ -133,6 +139,10 @@ def scan(root, private_dir, cancelled=lambda: False, progress=lambda files, fold
     checked_parts = measured = 0
     started = time.perf_counter()
     seen_links = {}
+    whole_drive = os.name == "nt" and root == Path(root.anchor)
+    closed_files = {}
+    package_folders = set()
+    extra_s = 0.0
     singles = bytearray()
     count = 0
     biggest, candidates, recent = [], [], []
@@ -185,7 +195,10 @@ def scan(root, private_dir, cancelled=lambda: False, progress=lambda files, fold
         chain = (*parents, directory)
         check_private = directory == private_parent
         parts = None
+        denied = {}
         folder_index = len(snap.folders)
+        if whole_drive and key.casefold().startswith(APP_ROOT + "/"):
+            package_folders.add(folder_index)
         totals = snap.folders.setdefault(key, [0, 0, 0])
         try:
             # Revalidate ancestors too. A queued directory may have been
@@ -206,7 +219,18 @@ def scan(root, private_dir, cancelled=lambda: False, progress=lambda files, fold
                 issue(key, "tree", "другой том")
                 continue
             stage = time.perf_counter()
-            with os.scandir(directory) as entries:
+            try:
+                listing = os.scandir(directory)
+            except PermissionError:
+                if whole_drive and key.casefold() == APP_ROOT:
+                    packages = accounting.package_paths(directory)
+                    for package in packages:
+                        if package != private_dir:
+                            pending.append((package, key + "/" + package.name, chain))
+                    LOG.info("package inventory roots=%d", len(packages))
+                    extra_s += time.perf_counter() - stage
+                raise
+            with listing as entries:
                 listing_s += time.perf_counter() - stage
                 while True:
                     stage = time.perf_counter()
@@ -247,6 +271,8 @@ def scan(root, private_dir, cancelled=lambda: False, progress=lambda files, fold
                     try:
                         logical, allocated, identity = file_measure(path, info)
                     except OSError as exc:
+                        if whole_drive and isinstance(exc, PermissionError):
+                            denied[entry.name] = info.st_size
                         issue(key, "files", failure(exc))
                         continue
                     finally:
@@ -279,13 +305,36 @@ def scan(root, private_dir, cancelled=lambda: False, progress=lambda files, fold
             if directory == root:
                 raise
             issue(key, "tree", failure(exc))
+        if denied:
+            stage = time.perf_counter()
+            accounting.add_denied(closed_files, key, chain, directory_info, denied)
+            extra_s += time.perf_counter() - stage
     if cancelled():
         raise Cancelled()
     _, final_info = checked_directory(root)
     if (final_info.st_dev, final_info.st_ino) != (volume, root_info.st_ino):
         LOG.warning("scan discarded reason=root_identity_changed")
         raise OSError("Во время сканирования сменился том или корневая папка")
-    snap.capacity, snap.free = volume_space(root)
+    balance = accounting.disk_balance(root) if whole_drive else None
+    if balance:
+        snap.capacity, snap.free, reserved = balance
+        if reserved:
+            snap.extra_allocations[accounting.RESERVE] = reserved
+    else:
+        snap.capacity, snap.free = volume_space(root)
+    if whole_drive:
+        stage = time.perf_counter()
+        amounts = accounting.unique_allocations(closed_files, SINGLE.iter_unpack(singles), seen_links)
+        snap.extra_allocations.update(amounts)
+        if package_folders:
+            snap.package_bytes = sum(row[1] for i, row in enumerate(snap.folders.values())
+                                     if i in package_folders)
+            snap.package_bytes += sum(row[1] for row in seen_links.values()
+                                      if all(i in package_folders for i in row[2:]))
+        extra_s += time.perf_counter() - stage
+        LOG.info("volume accounting extra_s=%.3f closed_bytes=%d reserved_bytes=%d package_bytes=%d",
+                 extra_s, sum(amounts.values()), snap.extra_allocations.get(accounting.RESERVE, 0),
+                 snap.package_bytes)
     snap.free_min, snap.free_max = min(low, snap.free), max(high, snap.free)
     snap.single_index = _encode_singles(singles)
     snap.hard_links = list(seen_links.values())

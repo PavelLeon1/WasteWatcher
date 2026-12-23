@@ -107,6 +107,16 @@ def signed(value):
     return ("+" if value > 0 else "") + size(value)
 
 
+def volume_extras(snap, measured):
+    root = Path(snap.root)
+    if (not root.anchor or root != Path(root.anchor) or snap.capacity is None
+            or not 0 <= snap.free <= snap.capacity or
+            any(type(n) is not int or n <= 0 for n in snap.extra_allocations.values())
+            or sum(snap.extra_allocations.values()) > snap.capacity - snap.free - measured):
+        return {}
+    return snap.extra_allocations
+
+
 def volume_breakdown(snap, measured, current_capacity=None):
     """Only a whole-volume root can be compared with the volume's used bytes."""
     root = Path(snap.root)
@@ -121,8 +131,51 @@ def volume_breakdown(snap, measured, current_capacity=None):
     if measured > used:
         return 0, (f"Сумма папок превышает занятое место на {size(measured-used)}. "
                    "Во время обхода данные могли измениться." + note)
+    extras = volume_extras(snap, measured)
+    if extras:
+        measured += sum(extras.values())
+    elif snap.extra_allocations:
+        note += " Дополнительные размеры расходятся с балансом тома и исключены."
     share = f" ({100 * measured / used:.1f} %)" if used else ""
     return used - measured, f"Учтено {size(measured)} из {size(used)}{share}." + note
+
+
+def volume_details(snap, measured, remainder, reference):
+    lines = [f"Снимок от {stamp(snap.finished)}", f"Файлы в папках и общие файлы — {size(measured)}"]
+    if snap.package_bytes:
+        lines.append(f"    в том числе WindowsApps — {size(snap.package_bytes)}")
+    extras = volume_extras(snap, measured)
+    for label, amount in sorted(extras.items(), key=lambda row: -row[1]):
+        lines.append(f"{label} — {size(amount)}")
+    lines.append(f"Остаток — {size(remainder)}")
+    if snap.diagnostic:
+        report = snap.diagnostic
+        lines.extend(["", f"Сводка Windows от {stamp(report['at'])} учтена в этом снимке."])
+        if "shadow_used" in report:
+            lines.append(f"Из выделенного для копий места использовано {size(report['shadow_used'])}.")
+        lines.append(f"Расхождение счётчиков при сверке — {size(report['drift'])}.")
+        return "\n".join(lines)
+    if extras:
+        lines.extend(["", "Для закрытых файлов использованы размеры из каталогов. "
+                      "Эти данные могут отставать от изменений файлов."])
+    if reference:
+        date = datetime.fromtimestamp(reference["at"]).strftime("%d.%m.%Y %H:%M")
+        lines.extend(["", f"Отдельный замер Windows от {date}"])
+        if "shadow" in reference:
+            lines.extend([f"Теневые копии — выделено {size(reference['shadow'])}, из них "
+                          f"использовано {size(reference['shadow_used'])}",
+                          f"Прочие данные System Volume Information — {size(reference['system'] - reference['shadow'])}"])
+        else:
+            lines.append(f"System Volume Information — {size(reference['system'])}")
+        lines.extend([f"Системные файлы NTFS — {size(reference['ntfs'])}",
+                      f"Структуры каталогов — {size(reference['directories'])}",
+                      f"Дополнительные потоки и метаданные файлов — {size(reference['streams'])}",
+                      "", "Размеры могли измениться. Данные разового замера "
+                      "показаны для справки и не вычитаются из остатка."])
+    else:
+        lines.extend(["", "В остаток могут входить теневые копии, служебные данные "
+                      "файловой системы и папки с ограниченным доступом."])
+    return "\n".join(lines)
 
 
 def snapshot_notice(before, after):

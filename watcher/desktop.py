@@ -1,4 +1,5 @@
 from bisect import bisect_left
+import gc
 import os
 import queue
 import sqlite3
@@ -23,7 +24,7 @@ from .scanning import Cancelled, LinkCoverage, subtree_sizes
 from .views import (LAST_HOUR, LAST_TWO, YESTERDAY, bounds, chart_points, child_index, comparison_index,
                     comparison_note, file_differences, file_kind, folder_changes, history_usage_summary,
                     link_notice, observation_status, observation_summary, observer_fresh, signed, size,
-                    skip_group, snapshot_notice, stamp, volume_breakdown)
+                    skip_group, snapshot_notice, stamp, volume_breakdown, volume_details, volume_extras)
 
 
 def table(parent, columns, numeric=(), stretch=(0,)):
@@ -141,6 +142,9 @@ def row_frame(parent):
 
 class Window:
     def __init__(self, window, history, root, explicit_storage=False):
+        # Finalize cycles left by a previous Tk interpreter on its owning
+        # thread before the first history worker can trigger collection.
+        gc.collect()
         self.win, self.db = window, history
         self.root = checked_root(root)
         self.jobs = ThreadPoolExecutor(max_workers=2)
@@ -359,7 +363,12 @@ class Window:
             button = ttk.Radiobutton(modes, text=mode, value=mode, variable=self.map_mode, command=self.map_page)
             self.mode_buttons.append(button)
         self.map_files = ttk.Button(modes, text="Изменения файлов в этой ветви", command=self.show_map_files)
-        flow(modes, self.mode_buttons + [self.map_files])
+        self.balance_button = ttk.Button(modes, text="Баланс диска", command=self.show_balance, state="disabled")
+        self.diagnostic_button = ttk.Button(modes, text="Уточнить остаток…", command=self.start_diagnostic)
+        actions = self.mode_buttons + [self.map_files, self.balance_button]
+        if os.name == "nt":
+            actions.append(self.diagnostic_button)
+        flow(modes, actions)
         self.map_help = ttk.Label(current, foreground=MUTED, wraplength=760)
         self.map_help.pack(anchor="w")
         self.map_label = self.navigation(current, "map")
@@ -368,7 +377,7 @@ class Window:
         self.canvas.bind("<Configure>", lambda e: self.paint_map())
         self.tile_paths = {}
         self.canvas.bind("<Button-1>", self.click_map)
-        self.map_rows = table(current, [("Папка", 360), ("На диске", 155)], numeric=(1,))
+        self.map_rows = table(current, [("Папка или категория", 360), ("На диске", 155)], numeric=(1,))
         self.map_rows.bind("<Double-1>", self.enter_map)
         self.map_rows.bind("<Return>", self.enter_map)
         ttk.Label(big, text="До 200 самых крупных файлов по месту на диске. Назначение определено по пути.",
@@ -516,16 +525,43 @@ class Window:
         self.usage_at = 0
         self.refresh_at = 0
 
-    def capture(self):
+    def start_diagnostic(self):
+        if self.scan_job or self.closing or self.root != Path(self.root.anchor):
+            return
+        if messagebox.askokcancel(
+                "Уточнить остаток",
+                f"Сделать новый снимок диска {self.root.drive}?\n\n"
+                "После обхода Windows один раз запросит права для Windows PowerShell. "
+                "Она проверит размеры теневых копий и служебных данных NTFS. "
+                "Содержимое файлов не читается.\n\n"
+                "Если отклонить запрос Windows, сохранится обычный снимок. Фон продолжит работать без повышения прав.",
+                parent=self.win):
+            self.capture(extended=True)
+
+    def capture(self, *, extended=False):
         if self.scan_job:
             self.stop.set()
             return
         self.stop.clear()
         dest = self.root
         def capture_in_worker():
-            self.db.capture(dest, self.stop.is_set,
-                            lambda n, d: self.events.put(f"Прочитано файлов: {n:,} · папок: {d:,}"))
+            notice = ""
+            def supplement(snap, cancelled):
+                nonlocal notice
+                from .windows_report import diagnose
+                self.events.put("Обход завершён. Ожидается ответ Windows на разовый запрос прав…")
+                notice = diagnose(snap, cancelled)
+            result = self.db.capture(dest, self.stop.is_set,
+                                     lambda n, d: self.events.put(f"Прочитано файлов: {n:,} · папок: {d:,}"),
+                                     diagnostic=supplement if extended else None)
+            if extended:
+                if notice:
+                    return notice + " Сохранён обычный снимок."
+                measured = sum(row[1] for row in result.folders.values())
+                remainder, summary = volume_breakdown(result, measured)
+                return summary + "\n\n" + volume_details(result, measured, remainder, None)
         self.scan_job = self.jobs.submit(capture_in_worker)
+        self.diagnostic_button.configure(state="disabled")
         self.measure.configure(text="Отменить замер")
         self.arrange_controls()
         self.source.configure(state="disabled")
@@ -760,8 +796,10 @@ class Window:
                 self.arrange_controls()
                 self.source.configure(state="normal")
                 try:
-                    job.result()
+                    notice = job.result()
                     self.invalidate()
+                    if notice and not self.closing:
+                        messagebox.showinfo("Результат уточнения", notice, parent=self.win)
                 except Cancelled:
                     self.status.configure(text="Замер отменён. Предыдущая история доступна.")
                 except Busy as exc:
@@ -769,6 +807,7 @@ class Window:
                 except Exception as exc:
                     log_failure("manual_scan", exc)
                     self.status.configure(text="Ошибка замера: " + str(exc))
+                self.update_diagnostic_button()
             if self.closing:
                 if not self.scan_job:
                     self.jobs.shutdown(wait=False, cancel_futures=True)
@@ -869,9 +908,21 @@ class Window:
         summary = f"Последний снимок периода   ·   путей с пропусками: {len(locations)} из {len(holes)}   ·   случаев: {sum(r[-1] for r in rows)}"
         self.coverage_summary.configure(text=summary if self.snapshot else "За выбранный период нет снимка")
 
+    def update_diagnostic_button(self):
+        ready = (not self.scan_job and self.root == Path(self.root.anchor)
+                 and self.map_path == "." and self.map_mode.get() == MAP_MODES[0])
+        self.diagnostic_button.configure(state="normal" if ready else "disabled")
+
+    def show_balance(self):
+        snap = self.snapshot
+        if snap:
+            text = volume_details(snap, self.sizes.get(".", 0), self.breakdown[0], self.db.volume_reference(snap))
+            messagebox.showinfo("Баланс диска", text, parent=self.win)
+
     def map_page(self):
         mode = self.map_mode.get()
         self.unaccounted = 0
+        self.map_extras = {}
         delta = mode != MAP_MODES[0]
         if self.map_path not in (self.movement if delta else self.sizes):
             self.map_path = "."
@@ -889,14 +940,22 @@ class Window:
             help_text = "Площадь показывает занятое место в последнем снимке. Щёлкните прямоугольник, чтобы раскрыть папку."
             if self.map_path == "." and self.snapshot:
                 self.unaccounted, summary = self.breakdown
-                total += self.unaccounted
+                self.map_extras = volume_extras(self.snapshot, total)
+                total += self.unaccounted + sum(self.map_extras.values())
                 if summary:
                     help_text = summary
+                    if self.snapshot.diagnostic:
+                        help_text += " Расширенный снимок. Сиреневым показаны закрытые файлы, резерв и данные Windows."
+                    elif self.map_extras:
+                        help_text += " Сиреневым показаны закрытые файлы и резерв тома."
                     if self.unaccounted:
-                        help_text += " Жёлтым показан остаток, который нельзя отнести к конкретной папке."
+                        help_text += " Жёлтым показан остаток без привязки к папкам."
         if not self.has_pair:
             help_text += " Для отображения изменений нужны два снимка в выбранном периоде."
         self.map_help.configure(text=help_text)
+        show_balance = self.snapshot and self.breakdown[1] and not delta and self.map_path == "."
+        self.balance_button.configure(state="normal" if show_balance else "disabled")
+        self.update_diagnostic_button()
         self.map_files.configure(state="normal" if self.has_pair else "disabled")
         self.map_label.configure(text=f"{self.root if self.map_path == '.' else self.map_path}   ·   {size(total)}")
         self.map_rows.heading("1", text=mode)
@@ -904,6 +963,8 @@ class Window:
         rows = [(key.rsplit("/", 1)[-1], size(val)) for key, val in self.map_items]
         if self.map_direct:
             rows.append(("Файлы непосредственно в папке", size(self.map_direct)))
+        for label, amount in sorted(self.map_extras.items(), key=lambda row: -row[1]):
+            rows.append((label, size(amount)))
         if self.unaccounted:
             rows.append((UNACCOUNTED, size(self.unaccounted)))
         fill(self.map_rows, rows, "Нет папок для этого режима" if self.snapshot else "Выберите период со снимками")
@@ -911,7 +972,8 @@ class Window:
 
     def paint_map(self):
         self.tile_paths = paint_map(self.canvas, getattr(self, "map_items", []), getattr(self, "map_direct", 0),
-                                    self.map_mode.get(), self.chart_font, getattr(self, "unaccounted", 0))
+                                    self.map_mode.get(), self.chart_font, getattr(self, "unaccounted", 0),
+                                    sum(getattr(self, "map_extras", {}).values()))
 
     def click_map(self, event):
         # Text and rectangle share a tag. One binding lasts for the entire canvas.
@@ -970,5 +1032,7 @@ def launch(history, root, explicit_storage=False, verbose=False):
         window.mainloop()
         if app.next_history is None:
             return
+        app.jobs.shutdown(wait=True, cancel_futures=True)
         history, root, explicit_storage = app.next_history, app.root, False
+        del app, window
         setup_log(history.directory, "desktop", verbose)

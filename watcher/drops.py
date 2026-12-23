@@ -15,6 +15,7 @@ class Drop:
     before: int
     detected: float
     low: int
+    minimum_at: float
 
     @property
     def loss(self):
@@ -44,7 +45,9 @@ class DropWindow:
             self.active = None
         if self.active:
             episode = self.active
-            episode.low = min(episode.low, free)
+            if free < episode.low:
+                episode.low = free
+                episode.minimum_at = at
             # A small amount of ongoing disk activity need not leave the
             # free space exactly where it was before a temporary allocation.
             if (free - episode.low) * 10 >= episode.loss * 9:
@@ -55,6 +58,6 @@ class DropWindow:
         else:
             start, before = peaks[0]
             if at > start and before - free >= DROP:
-                self.active = Drop(start, before, at, free)
+                self.active = Drop(start, before, at, free, at)
                 return self.active, None
         return None, None

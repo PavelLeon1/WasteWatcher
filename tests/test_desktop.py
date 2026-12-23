@@ -55,6 +55,42 @@ class MapAndPeriodTest(unittest.TestCase):
         ui.move("map", ".")
         self.assertEqual(ui.unaccounted, 0)
 
+    def test_balance_is_separate_from_folders_and_hidden_in_subfolders(self):
+        ui = self.ui
+        ui.root = Path(self.root.anchor)
+        volume = str(ui.root.stat().st_dev)
+        now = time.time()
+        self.db.save(Snapshot(str(ui.root), volume, now-10, now, 200, capacity=1000,
+                              folders={".": [0,0,0], "data": [500,500,1]},
+                              extra_allocations={"Файл подкачки": 120}, package_bytes=80))
+        ui.request()
+        ui.accept(ui.fetch_job.result(timeout=10))
+        self.assertEqual(ui.unaccounted, 180)
+        self.assertIn(("Файл подкачки", "120 Б"), ui.map_rows.rows)
+        self.assertIn("800 Б", ui.map_label.cget("text"))
+        with patch("watcher.desktop.messagebox.showinfo") as info:
+            ui.balance_button.invoke()
+            self.assertIn("WindowsApps — 80 Б", info.call_args.args[1])
+        ui.move("map", "data")
+        self.assertEqual(ui.map_extras, {})
+        self.assertTrue(ui.balance_button.instate(["disabled"]))
+
+    def test_diagnostic_action_requires_confirmation_and_starts_only_on_drive(self):
+        ui = self.ui
+        ui.map_page()
+        self.assertTrue(ui.diagnostic_button.instate(["disabled"]))
+        ui.root = Path(self.root.anchor)
+        ui.map_page()
+        with (patch("watcher.desktop.messagebox.askokcancel", side_effect=[False, True]),
+              patch.object(ui, "capture") as capture):
+            ui.diagnostic_button.invoke()
+            capture.assert_not_called()
+            ui.diagnostic_button.invoke()
+            capture.assert_called_once_with(extended=True)
+        ui.map_mode.set("Прирост")
+        ui.map_page()
+        self.assertTrue(ui.diagnostic_button.instate(["disabled"]))
+
     def test_map_repaints_do_not_register_callbacks_and_clicks_use_current_tiles(self):
         ui, win = self.ui, self.win
         win.geometry("1100x780+16000+16000")

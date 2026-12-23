@@ -6,6 +6,7 @@ import os
 import sqlite3
 import stat
 import sys
+import tempfile
 import time
 import zlib
 from dataclasses import dataclass
@@ -112,6 +113,32 @@ def exclusive(path):
         except OSError as exc:
             raise Busy("Уже выполняется другой замер или фоновое наблюдение.") from exc
         yield  # Closing the file releases the operating system lock, including on crashes.
+
+
+def read_volume_reference(directory, snap):
+    """Optional local diagnostic, independent of snapshots and never propagated into them."""
+    if snap.diagnostic:
+        return None
+    try:
+        checked_root(directory)
+        path = directory / f"volume-{int(snap.volume):x}.json"
+        if not path.exists():
+            path = directory / "volume-reference.json"
+        safe_file(path)
+        with path.open("rb") as stream:
+            data = json.loads(stream.read(4097))
+        fields = ("system", "ntfs", "directories", "streams")
+        if isinstance(data, dict) and ("shadow" in data or "shadow_used" in data):
+            fields += ("shadow", "shadow_used")
+        if (isinstance(data, dict) and data.get("volume") == snap.volume
+                and data.get("capacity") == snap.capacity and snap.capacity
+                and type(data.get("at")) is int and 0 < data["at"] <= time.time()
+                and all(type(data.get(k)) is int and 0 <= data[k] <= snap.capacity for k in fields)
+                and data.get("shadow_used", 0) <= data.get("shadow", 0) <= data["system"]):
+            return data
+    except (OSError, ValueError, RecursionError):
+        pass
+    return None
 
 
 class History:
@@ -369,14 +396,48 @@ class History:
             raise ValueError("Снимок больше не хранится")
         return Snapshot(**json.loads(zlib.decompress(row[0])))
 
-    def capture(self, root, cancelled=lambda: False, progress=lambda files, folders: None, *, pace=None, stop=None):
+    def capture(self, root, cancelled=lambda: False, progress=lambda files, folders: None, *,
+                pace=None, stop=None, diagnostic=None):
         with exclusive(self.directory / "scan.lock"):
             LOG.info("scan started")
             result = scan(root, self.directory, cancelled, progress, pace)
+            if diagnostic and not cancelled():
+                diagnostic(result, cancelled)
             if cancelled():
                 raise Cancelled()
             self.save(result, stop=stop)
+            if result.diagnostic:
+                self._remember_report(result)
             return result
+
+    def _remember_report(self, snap):
+        """Publish the dated summary only after the snapshot commit. No elevated writes."""
+        pending = None
+        try:
+            self._checked_storage()
+            path = self.directory / f"volume-{int(snap.volume):x}.json"
+            safe_file(path)
+            data = dict(snap.diagnostic, volume=snap.volume, capacity=snap.capacity,
+                        at=int(snap.diagnostic["at"]))
+            with tempfile.NamedTemporaryFile(dir=self.directory, mode="w", encoding="utf-8",
+                                             delete=False) as stream:
+                pending = Path(stream.name)
+                json.dump(data, stream)
+            os.replace(pending, path)
+        except (ValueError, OSError) as exc:
+            LOG.warning("diagnostic reference unavailable code=%s", error_code(exc))
+            if pending:
+                with contextlib.suppress(OSError):
+                    pending.unlink(missing_ok=True)
+
+    def volume_reference(self, snap):
+        if snap.diagnostic:
+            return None
+        try:
+            self._checked_storage()
+        except (OSError, ValueError):
+            return None
+        return read_volume_reference(self.directory, snap)
 
     def monitor_state(self):
         with self.connection() as db:

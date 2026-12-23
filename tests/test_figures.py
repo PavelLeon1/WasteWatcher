@@ -78,6 +78,14 @@ class HistoryFigureTest(unittest.TestCase):
 
 
 class FolderFigureTest(unittest.TestCase):
+    def test_extra_is_separate_and_only_in_balance_mode(self):
+        c, font = drawing()
+        paths = paint_map(c, [("app", 50)], 0, MAP_MODES[0], font, 100, 150)
+        self.assertEqual(list(paths.values()), [None, None, "app"])
+        self.assertIn("Дополнительно учтено", labels(c))
+        paths = paint_map(c, [("app", 50)], 0, MAP_MODES[1], font, 100, 150)
+        self.assertEqual(list(paths.values()), ["app"])
+
     def test_volume_remainder_is_separate_from_folders_and_has_no_destination(self):
         c, font = drawing(1400, 480)
         paths = paint_map(c, [("folder", 300)], 100, MAP_MODES[0], font, 600)
