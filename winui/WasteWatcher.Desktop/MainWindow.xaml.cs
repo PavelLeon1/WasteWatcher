@@ -14,6 +14,7 @@ public sealed partial class MainWindow : Window
     public MainWindow()
     {
         InitializeComponent();
+        Shell.RequestedTheme = ThemePreference.Read();
         ExtendsContentIntoTitleBar = true;
         SetTitleBar(DragArea);
         Closed += (_, _) => _lifetime.Cancel();
@@ -23,6 +24,8 @@ public sealed partial class MainWindow : Window
     private async void Start(object sender, RoutedEventArgs args)
     {
         Shell.Loaded -= Start;
+        Shell.ActualThemeChanged += (_, _) => ApplyTheme();
+        ApplyTheme();
         double scale = Shell.XamlRoot.RasterizationScale;
         var bounds = Microsoft.UI.Windowing.DisplayArea.GetFromWindowId(
             AppWindow.Id, Microsoft.UI.Windowing.DisplayAreaFallback.Primary).WorkArea;
@@ -49,7 +52,9 @@ public sealed partial class MainWindow : Window
         _loading = true;
         Refresh.IsEnabled = Picker.IsEnabled = CompareButton.IsEnabled = ResetPeriod.IsEnabled = false;
         Progress.Visibility = Visibility.Visible;
+        Status.Visibility = Visibility.Visible;
         Status.Text = "Читаем сохранённые снимки…";
+        bool rendering = false;
         var timer = Stopwatch.StartNew();
         try
         {
@@ -62,18 +67,27 @@ public sealed partial class MainWindow : Window
             if (result is null)
             {
                 _data = null;
+                ObserverState.Text = "";
                 ShowPage();
                 Status.Text = "Пока нет снимков. Дождитесь полного обхода в WasteWatcher и нажмите «Обновить».";
                 return;
             }
 
+            rendering = true;
             Present(result);
             _data = result;
             ShowPage();
-            string state = result.Active ? "Наблюдатель на связи" : "Нет свежего отклика наблюдателя";
             SnapshotChoice selected = result.Choices[result.Position];
-            PickerLabel.Text = $"{DayLabel(selected, true)}   ·   {Stamp(selected.At, "HH:mm")}";
-            Status.Text = $"Снимок № {selected.Number} от {Stamp(result.At, "dd.MM.yyyy HH:mm")}  ·  {state} на {DateTime.Now:HH:mm}";
+            string area = result.IsVolume ? result.Area + "  ·  " : "";
+            PickerLabel.Text = $"{area}№ {selected.Number}  ·  {DayLabel(selected, true)}  {Stamp(selected.At, "HH:mm")}";
+            string full = $"{result.Area} · Снимок № {selected.Number} от {Stamp(result.At, "dd.MM.yyyy HH:mm:ss")}";
+            ToolTipService.SetToolTip(Picker, full);
+            Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(Picker, full);
+            ObserverState.Text = result.Active ? "Наблюдатель активен" : "Нет свежего отклика";
+            ToolTipService.SetToolTip(ObserverState, $"На момент загрузки в {DateTime.Now:HH:mm}");
+            UpdateObserver(result.Active);
+            Status.Text = "";
+            Status.Visibility = Visibility.Collapsed;
             Debug.WriteLine($"Snapshot loaded in {timer.ElapsedMilliseconds} ms");
         }
         catch (ExpiredSelectionException)
@@ -89,7 +103,13 @@ public sealed partial class MainWindow : Window
         }
         catch (Exception error)
         {
-            Debug.WriteLine($"Read failed: {error.GetType().Name} after {timer.ElapsedMilliseconds} ms");
+            Debug.WriteLine($"Snapshot failed: rendering={rendering}, {error.GetType().Name} after {timer.ElapsedMilliseconds} ms");
+            if (rendering)
+            {
+                Status.Text = "Не удалось отобразить снимок. Обновите список или выберите другое время.";
+                return;
+            }
+
             Status.Text = error is FileNotFoundException or DirectoryNotFoundException
                 ? "Не найдены компоненты Python. Запускайте окно из собранного проекта с окружением .venv."
                 : "Не удалось прочитать историю. Возможно, снимок уже удалён при прореживании. Обновите список.";
@@ -113,21 +133,77 @@ public sealed partial class MainWindow : Window
         }
     }
 
+    private void ToggleTheme(object sender, RoutedEventArgs args)
+    {
+        Shell.RequestedTheme = Shell.ActualTheme == ElementTheme.Dark ? ElementTheme.Light : ElementTheme.Dark;
+        ThemeWarning.Visibility = ThemePreference.Save(Shell.RequestedTheme)
+            ? Visibility.Collapsed : Visibility.Visible;
+    }
+
+    private void ApplyTheme()
+    {
+        ThemeIcon.Glyph = Shell.ActualTheme == ElementTheme.Dark ? "\uE706" : "\uE708";
+        string action = Shell.ActualTheme == ElementTheme.Dark ? "Включить светлую тему" : "Включить тёмную тему";
+        ToolTipService.SetToolTip(ThemeButton, action);
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(ThemeButton, action);
+        AppWindow.TitleBar.ButtonForegroundColor = Shell.ActualTheme == ElementTheme.Dark
+            ? Microsoft.UI.Colors.White : Microsoft.UI.Colors.Black;
+        UpdateObserver(_data?.Active == true);
+        if (Home.Visibility == Visibility.Visible)
+        {
+            DrawChart();
+        }
+    }
+
+    private void UpdateObserver(bool active)
+    {
+        bool dark = Shell.ActualTheme == ElementTheme.Dark;
+        var color = active ? (dark ? Microsoft.UI.Colors.MediumAquamarine : Microsoft.UI.Colors.SeaGreen)
+            : (dark ? Microsoft.UI.Colors.Khaki : Microsoft.UI.Colors.DarkGoldenrod);
+        ObserverDot.Fill = new Microsoft.UI.Xaml.Media.SolidColorBrush(color);
+    }
+
+    private static void StackColumns(Grid grid, bool narrow)
+    {
+        for (int i = 0; i < grid.Children.Count; i++)
+        {
+            var child = (FrameworkElement)grid.Children[i];
+            Grid.SetRow(child, narrow ? i : 0);
+            Grid.SetColumn(child, narrow ? 0 : i);
+            grid.ColumnDefinitions[i].Width = new GridLength(narrow && i > 0 ? 0 : 1, GridUnitType.Star);
+        }
+
+        grid.ColumnSpacing = narrow ? 0 : 10;
+        grid.RowSpacing = narrow ? 8 : 0;
+    }
+
     private void ContentSizeChanged(object sender, SizeChangedEventArgs args)
     {
-        bool narrow = args.NewSize.Width < 700;
-        foreach (FrameworkElement element in new FrameworkElement[] { PickerBar, BackToEvents, Investigate, DetailCard })
+        double width = args.NewSize.Width;
+        bool narrow = width < 635;
+        if (width <= 0)
+        {
+            return;
+        }
+        foreach (FrameworkElement element in new FrameworkElement[] { PickerBar, BackToEvents, Investigate })
         {
             Grid.SetRow(element, narrow ? 1 : 0);
             Grid.SetColumn(element, narrow ? 0 : 1);
         }
 
-        DetailCard.Width = narrow ? double.NaN : 266;
+        Picker.Width = Math.Clamp(width - 91, 145, 282);
+        StackColumns(Split, width < 685);
+        StackColumns(FlowLabel, width < 488);
+        StackColumns(EventMetrics, width < 488);
+        StackColumns(FolderValues, width < 488);
+        StackColumns(BalanceNumbers, width < 556);
+        RingScale.Width = width < 480 ? 100 : 132;
         Investigate.HorizontalAlignment = narrow ? HorizontalAlignment.Left : HorizontalAlignment.Stretch;
-        PickerBar.HorizontalAlignment = narrow ? HorizontalAlignment.Left : HorizontalAlignment.Stretch;
-        DriveIcon.Visibility = narrow ? Visibility.Collapsed : Visibility.Visible;
+        PickerBar.HorizontalAlignment = narrow ? HorizontalAlignment.Left : HorizontalAlignment.Right;
+        DriveIcon.Visibility = width < 500 ? Visibility.Collapsed : Visibility.Visible;
         ModeLabel.Visibility = Navigation.DisplayMode == NavigationViewDisplayMode.Expanded
             ? Visibility.Visible : Visibility.Collapsed;
+        PreviewLabel.Visibility = Shell.ActualWidth < 575 ? Visibility.Collapsed : Visibility.Visible;
     }
 
     private void Navigate(NavigationView sender, NavigationViewSelectionChangedEventArgs args)
@@ -179,6 +255,7 @@ public sealed partial class MainWindow : Window
 
     private void Present(Dashboard data)
     {
+        TotalLabel.Text = UsedLabel.Text = "";
         DriveTitle.Text = data.IsVolume ? $"Диск {data.Area}" : $"Область наблюдения · {data.Area}";
         Usage.Visibility = Visibility.Collapsed;
         CapacityLabel.Text = $"На диске свободно {Size(data.Free)}";
@@ -186,7 +263,9 @@ public sealed partial class MainWindow : Window
         {
             Usage.Visibility = Visibility.Visible;
             Usage.Value = (double)(total - data.Free) / total;
-            CapacityLabel.Text = $"Свободно {Size(data.Free)} из {Size(total)}   ·   Занято {Size(total - data.Free)}";
+            CapacityLabel.Text = $"Свободно {Size(data.Free)}";
+            TotalLabel.Text = $"{Size(total)} всего";
+            UsedLabel.Text = $"Занято {Size(total - data.Free)}";
         }
 
         bool custom = data.CompareKey is not null;
@@ -198,27 +277,21 @@ public sealed partial class MainWindow : Window
         ChartNote.Text = data.Points.Length < 2
             ? "Для графика нужно хотя бы два опроса диска."
             : $"{period}  ·  Перерывов в наблюдении — {data.Gaps}";
-        BalanceHeading.Text = data.IsVolume ? LocalizeSizes(data.Summary) : $"Учтено в папке {Size(data.Accounted)}";
-        Balance.Text = data.IsVolume ? LocalizeSizes(data.Details) : "Охват всего диска можно рассчитать только по снимку корня тома.";
-        Quality.Text = LocalizeSizes(data.Quality);
-        ShowCoverage.Content = "Посмотреть охват замера";
-        if (data.IsVolume && data.Capacity is long capacity && capacity > data.Free && data.Accounted <= capacity - data.Free)
-        {
-            double share = 100.0 * data.Accounted / (capacity - data.Free);
-            ShowCoverage.Content = $"Учтено {share:F1} % занятого места  ›";
-        }
-
+        PresentCoverage(data);
+        _chartLosses = data.Losses.OrderByDescending(item => item.Bytes).Take(2).ToArray();
+        Chart.Visibility = data.Points.Length < 2 ? Visibility.Collapsed : Visibility.Visible;
         PresentComparison(data.Comparison, data.At);
         PresentDiagnostics(data);
         _cachedPair = null;
         Episodes.Children.Clear();
+        _episodesShown = 0;
         if (data.Losses.Length == 0)
         {
             Episodes.Children.Add(Note(data.Points.Length < 2
                 ? "Недостаточно данных." : "В доступных опросах резких снижений нет."));
         }
 
-        AppendEpisodes(data.Losses);
+        AppendEpisodes(data);
     }
 
     private static TextBlock Note(string text)
@@ -228,13 +301,20 @@ public sealed partial class MainWindow : Window
 
     private void PresentComparison(Comparison? pair, double end)
     {
-        SetFolders(pair?.Items ?? []);
+        SetFolders(pair?.Items ?? [], pair, end);
+        ChangeIcon.Glyph = pair?.Change switch
+        {
+            > 0 => "\uE74B",
+            < 0 => "\uE74A",
+            _ => "\uE946"
+        };
+        FlowLabel.Visibility = pair is null ? Visibility.Collapsed : Visibility.Visible;
         ToMap.IsEnabled = _folders.Length > 0;
         if (pair is null)
         {
             ChangeLabel.Text = Interval.Text = "Нет предыдущего снимка этой области.";
             Leader.Text = "Для сравнения выберите более поздний снимок.";
-            FlowLabel.Text = Residual.Text = "";
+            Residual.Text = "";
             return;
         }
 
@@ -245,10 +325,13 @@ public sealed partial class MainWindow : Window
             _ => "Занятое место на диске не изменилось"
         };
         Leader.Text = _folders.Length > 0
-            ? $"Самый большой прирост — {_folders[0].Name}  {Delta(_folders[0].Bytes)}"
+            ? $"Больше всего выросла папка {_folders[0].Name}  {Delta(_folders[0].Bytes)}"
             : "В сравнимых папках роста нет.";
         Interval.Text = $"{Stamp(pair.Start)} — {Stamp(end)}";
-        FlowLabel.Text = $"Изменение на диске {Delta(pair.Change)}\nРост в папках {Delta(pair.Grown)}     Уменьшение {Delta(-pair.Shrunk)}";
-        Residual.Text = $"Вне сравнимых папок {Delta(pair.Residual)}. Сюда могут входить системные данные, пропуски и изменения за время обхода.\n{LocalizeSizes(pair.Links)}".TrimEnd();
+        FlowGrowth.Text = Delta(pair.Grown);
+        FlowShrink.Text = Delta(-pair.Shrunk);
+        FlowChange.Text = Delta(pair.Change);
+        Residual.Text = $"Вне сравнимых папок {Delta(pair.Residual)}. {LocalizeSizes(pair.Links)}".TrimEnd();
+        ToolTipService.SetToolTip(Residual, "Системные данные, пропуски и изменения во время обхода.");
     }
 }

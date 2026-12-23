@@ -25,11 +25,20 @@ internal sealed record Dashboard(
     string Summary,
     string Quality,
     bool Extended,
+    CoverageData Coverage,
     string Details,
     Comparison? Comparison,
     PointSample[] Points,
     Loss[] Losses,
     int Gaps);
+
+internal sealed record CoverageData(long Measured, long WindowsApps, int Skipped, bool Excluded,
+    AllocationRow[] Extras, WindowsReport? Windows);
+
+internal sealed record AllocationRow(string Name, long Bytes);
+
+internal sealed record WindowsReport(double At, bool Included, long? System, long? Ntfs, long? Directories,
+    long? Streams, long? Shadow, long? ShadowUsed, long? Drift);
 
 internal sealed record SnapshotChoice(string Key, double At, long Number)
 {

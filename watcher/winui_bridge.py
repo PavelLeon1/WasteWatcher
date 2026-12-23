@@ -145,6 +145,23 @@ def _timeline(samples, choices):
     return dict(points=points, losses=losses, gaps=len(gaps))
 
 
+def _coverage(snap, measured, extras, reference):
+    # WindowsApps входит в measured, справочный замер не участвует в балансе.
+    report = snap.diagnostic or reference
+    windows = None
+    if report:
+        windows = dict(at=report["at"], included=bool(snap.diagnostic),
+                       system=report.get("system"), ntfs=report.get("ntfs"),
+                       directories=report.get("directories"), streams=report.get("streams"),
+                       shadow=report.get("shadow"), shadowUsed=report.get("shadow_used"),
+                       drift=report.get("drift"))
+    return dict(measured=measured, windowsApps=snap.package_bytes, skipped=len(snap.holes),
+                excluded=bool(snap.extra_allocations and not extras),
+                extras=[dict(name=name, bytes=size) for name, size in
+                        sorted(extras.items(), key=lambda row: -row[1])],
+                windows=windows)
+
+
 def dashboard(directory, selection=None, *, compare=None, now=None):
     raw = _read(directory, selection, time.time() if now is None else now, compare)
     if raw is None:
@@ -173,6 +190,7 @@ def dashboard(directory, selection=None, *, compare=None, now=None):
         capacity=latest.capacity, free=latest.free, accounted=measured + sum(extra.values()),
         remainder=remainder, summary=summary, quality=views.snapshot_notice(before, latest),
         extended=bool(latest.diagnostic),
+        coverage=_coverage(latest, measured, extra, reference),
         details=views.volume_details(latest, measured, remainder, reference) if is_volume and valid_balance else "",
         comparison=comparison, **_timeline(samples, choices[position:]))
 

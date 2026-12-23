@@ -54,8 +54,7 @@ public sealed partial class MainWindow
     {
         TracePanel.Visibility = data.IsVolume ? Visibility.Visible : Visibility.Collapsed;
         TraceHint.Text = data.CanTrace
-            ? $"Диск {data.Area}  ·  Начните замер перед повторением проблемы. Windows запросит разрешение. " +
-                "Сохраним до 16 сводок с именами программ без путей к файлам."
+            ? "Windows запросит разрешение. Сохраняются до 16 сводок с именами программ без путей к файлам."
             : "Для нового замера нужен исходный локальный том NTFS.";
         if (_diagnostics is null)
         {
@@ -80,12 +79,16 @@ public sealed partial class MainWindow
         }
     }
 
+    private static bool MatchesEvent(DiskReport report, Loss loss)
+    {
+        return report.Drop >= 512L * 1024 * 1024 && report.Low > loss.Start && report.Low <= loss.MinimumAt;
+    }
+
     private void PresentRelatedTrace(Dashboard data, Loss loss)
     {
         _openedLoss = loss;
         // Привязываем только зафиксированный минимум на том же томе, внутри снижения.
-        var related = data.Reports?.Where(r => r.Drop >= 512L * 1024 * 1024 &&
-            r.Low > loss.Start && r.Low <= loss.MinimumAt).ToArray();
+        var related = data.Reports?.Where(r => MatchesEvent(r, loss)).ToArray();
         EventTrace.Visibility = related is { Length: > 0 } ? Visibility.Visible : Visibility.Collapsed;
         EventTrace.Text = related switch
         {

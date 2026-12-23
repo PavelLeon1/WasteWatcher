@@ -45,6 +45,9 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual(old["accounted"], 650)
         self.assertEqual(old["remainder"], 150)
         self.assertTrue(old["extended"])
+        self.assertEqual(old["coverage"]["measured"], 500)
+        self.assertEqual(old["coverage"]["extras"], [dict(name="NTFS", bytes=150)])
+        self.assertTrue(old["coverage"]["windows"]["included"])
         self.assertIn("NTFS", old["details"])
         self.assertIsNone(old["comparison"])
         self.assertEqual([p["at"] for p in old["points"]], [1000])
@@ -61,6 +64,25 @@ class BridgeTests(unittest.TestCase):
         self.assertIn("Отдельный замер Windows", data["details"])
         self.assertEqual((data["accounted"], data["remainder"]), (400, 400))
         self.assertFalse(data["extended"])
+        self.assertFalse(data["coverage"]["windows"]["included"])
+        self.assertEqual(data["coverage"]["windows"]["ntfs"], 20)
+        self.assertEqual(data["coverage"]["extras"], [])
+
+    def test_coverage_subsets_and_invalid_extras_are_not_added_twice(self):
+        self.db.save(self.snapshot(1000, capacity=1000, folders={".": [500, 500, 1]},
+                                   package_bytes=90, extra_allocations={"A": 10, "B": 30},
+                                   holes={"Windows": {"access": 1}}))
+        data = bridge.dashboard(self.directory)
+        parts = data["coverage"]
+        self.assertEqual((parts["measured"], parts["windowsApps"], parts["skipped"]), (500, 90, 1))
+        self.assertEqual([item["bytes"] for item in parts["extras"]], [30, 10])
+        self.assertEqual((data["accounted"], data["remainder"]), (540, 260))
+        self.db.save(self.snapshot(2000, capacity=1000, folders={".": [500, 500, 1]},
+                                   extra_allocations={"A": 301}))
+        data = bridge.dashboard(self.directory)
+        self.assertTrue(data["coverage"]["excluded"])
+        self.assertEqual(data["coverage"]["extras"], [])
+        self.assertEqual((data["accounted"], data["remainder"]), (500, 300))
 
     def test_expired_key_is_not_silently_substituted(self):
         self.db.save(self.snapshot(1000))

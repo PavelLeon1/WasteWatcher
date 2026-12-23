@@ -17,20 +17,23 @@ def populate(directory):
 
     volume = str(Path(root).stat().st_dev)
 
-    def save(end, free, sizes):
-        db.save(Snapshot(root, volume, end - 35, end, free=free * MIB, capacity=250 * 1024 * MIB,
+    def save(end, free, sizes, *, capacity=250 * 1024 * MIB):
+        db.save(Snapshot(root, volume, end - 35, end, free=free * MIB, capacity=capacity,
                          folders={key: [size * MIB, size * MIB, 1] for key, size in sizes.items()},
                          free_min=free * MIB, free_max=free * MIB))
 
     # Снижение до самого первого полного снимка. Карта для него недоступна.
     db.sample(root, volume, at - 86460, 76000 * MIB)
-    save(at - 86400, 75000, {"Программы": 89000, "Windows": 60000, "Видеозаписи": 17000})
+    save(at - 86400, 75000, {"Программы": 89000, "Windows": 60000, "Видеозаписи": 17000}, capacity=None)
     save(at, 74000, {"Программы": 90000, "Windows": 60000, "Видеозаписи": 17000})
     for i in range(1, 180):
         if i not in range(101, 107):
             free = 74000 - i * 4 - (1450 if 45 < i < 50 else 0) - (900 if i > 127 else 0)
             db.sample(root, volume, at + i * 60, free * MIB)
-    save(at + 10800, 72380, {"Программы": 90360, "Windows": 59900, "Видеозаписи": 17850,
+    # Как в рабочей истории, суммарный рост за пределами первой восьмёрки
+    # больше прироста одной крупнейшей папки. Общий баланс не меняется.
+    save(at + 10800, 72380, {"Программы": 90360, "Windows": 58400, "Видеозаписи": 17850,
+                            **{f"Кэш {i}": 100 for i in range(15)},
                             "Проекты/Эскизы": 250, "Загрузки": 140, "Фото": 100, "Рабочий стол": 20})
     row = dict(drive=root[0].upper(), volume=volume, start=at + 45 * 60, low=at + 46 * 60 - 1,
                drop=1450 * MIB, recovered=1400 * MIB, lost=0, skipped=0, missed=2,
@@ -40,6 +43,8 @@ def populate(directory):
 
 def main():
     parser = argparse.ArgumentParser()
+    parser.add_argument("--theme", action="store_true", help="Проверить восстановление темы после перезапуска")
+    parser.add_argument("--preview-build", action="store_true", help="Использовать отдельную сборку bin/preview")
     parser.add_argument("--trace", action="store_true", help="Проверить живой сеанс ETW через UAC")
     args = parser.parse_args()
     (PROJECT / "tmp").mkdir(exist_ok=True)
@@ -49,6 +54,10 @@ def main():
         path = directory / "history.sqlite3"
         initial = path.read_bytes()
         command = ["pwsh", "-NoProfile", "-File", str(PROJECT / "winui" / "Test-Window.ps1"), str(directory)]
+        if args.preview_build:
+            command.append("-PreviewBuild")
+        if args.theme:
+            command.append("-Theme")
         if args.trace:
             from .benchmark_capture import Bench
             bench = Bench(Path(tmp))

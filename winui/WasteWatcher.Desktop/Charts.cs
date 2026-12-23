@@ -12,6 +12,15 @@ namespace WasteWatcher.Desktop;
 
 public sealed partial class MainWindow
 {
+    private static readonly Color[] _palette = [
+        Color.FromArgb(255, 17, 102, 159), Color.FromArgb(255, 22, 110, 117),
+        Color.FromArgb(255, 96, 74, 162), Color.FromArgb(255, 146, 81, 50),
+        Color.FromArgb(255, 67, 89, 131), Color.FromArgb(255, 123, 59, 110),
+        Color.FromArgb(255, 33, 99, 86), Color.FromArgb(255, 64, 82, 147),
+        Color.FromArgb(255, 79, 91, 101)
+    ];
+
+    private Loss[] _chartLosses = [];
     private FolderGrowth[] _folders = [];
     private FolderGrowth? _selected;
 
@@ -32,7 +41,8 @@ public sealed partial class MainWindow
         long min = points.Min(p => p.Free);
         long max = points.Max(p => p.Free);
         double span = Math.Max(1, points[^1].At - points[0].At);
-        var ink = new SolidColorBrush(Color.FromArgb(255, 19, 139, 202));
+        var ink = new SolidColorBrush(Shell.ActualTheme == ElementTheme.Dark
+            ? Color.FromArgb(255, 102, 198, 250) : Color.FromArgb(255, 0, 103, 184));
         var grid = new SolidColorBrush(ChartNote.Foreground is SolidColorBrush brush ? brush.Color : Colors.Gray);
         const int left = 92;
         for (int i = 0; i < 3; i++)
@@ -45,7 +55,7 @@ public sealed partial class MainWindow
             }
         }
 
-        bool longPeriod = span >= 86400;
+        bool longPeriod = Stamp(points[0].At, "yyyyMMdd") != Stamp(points[^1].At, "yyyyMMdd");
         string format = longPeriod && width > 355 ? "dd.MM HH:mm" : longPeriod ? "dd.MM" : "HH:mm";
         Caption(Stamp(points[0].At, format), left - 12, 125);
         Caption(Stamp(points[^1].At, format), width - (format.Length > 5 ? 80 : 40), 125);
@@ -93,6 +103,39 @@ public sealed partial class MainWindow
         }
 
         Paint();
+        // Показываем два крупнейших снижения, если подписи не пересекаются.
+        double previousX = double.NegativeInfinity;
+        foreach (Loss loss in _chartLosses)
+        {
+            if (width < 270 || loss.MinimumAt < points[0].At || loss.MinimumAt > points[^1].At)
+            {
+                continue;
+            }
+
+            double x = Math.Clamp(left + (width - left - 3) * (loss.MinimumAt - points[0].At) / span - 45, left, width - 95);
+            if (Math.Abs(previousX - x) < 98)
+            {
+                continue;
+            }
+
+            var marker = new Button
+            {
+                Content = $"−{Size(loss.Bytes)}",
+                FontSize = 12,
+                Padding = new Thickness(7, 2, 7, 2),
+                MinHeight = 24
+            };
+            AutomationProperties.SetAutomationId(marker, $"ChartLoss{Array.IndexOf(_data.Losses, loss)}");
+            ToolTipService.SetToolTip(marker, $"Показать событие · {Stamp(loss.MinimumAt)}");
+            marker.Click += async (_, _) =>
+            {
+                Navigation.SelectedItem = EventsTab;
+                await OpenEventAsync(loss);
+            };
+            double y = max == min ? 32 : 16 + 94.0 * (max - loss.FreeLow) / (max - min) - 30;
+            Place(Chart, marker, x, y < 0 ? y + 38 : Math.Min(y, 86));
+            previousX = x;
+        }
     }
 
     private void Caption(string label, double x, double y)
@@ -107,23 +150,60 @@ public sealed partial class MainWindow
         canvas.Children.Add(element);
     }
 
-    private void SetFolders(FolderGrowth[] folders)
+    private void SetFolders(FolderGrowth[] folders, Comparison? comparison = null, double end = 0)
     {
         _folders = folders;
         _selected = null;
         GrowthRows.Children.Clear();
-        Split.Visibility = folders.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
+        Tiles.Children.Clear();
+        Split.Visibility = DetailCard.Visibility = MapHint.Visibility =
+            folders.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
         MapNote.Text = folders.Length == 0
-            ? "Нет данных о росте. Для карты нужны два снимка и хотя бы одна выросшая папка."
-            : "Площадь показывает прирост. Выберите участок карты или строку списка для подробностей.";
-        foreach (var folder in folders)
+            ? "Для карты нужны два снимка и хотя бы одна выросшая папка."
+            : comparison is null ? "Рост папок" :
+                $"Рост папок   {Delta(comparison.Grown)}     ·     {Stamp(comparison.Start)} — {Stamp(end)}";
+        MapHint.Text = "Площадь плитки показывает рост за период." +
+            (comparison is { Shrunk: > 0 } ? $" Другие папки уменьшились на {Size(comparison.Shrunk)}." : "");
+        Tiles.Height = Math.Max(265, 43 * folders.Length + 44);
+        // Последняя строка объединяет остальные папки и может быть крупнее первой.
+        long maximum = folders.Length == 0 ? 1 : Math.Max(1L, folders.Max(item => item.Bytes));
+        for (int i = 0; i < folders.Length; i++)
         {
+            var folder = folders[i];
+            var content = RowGrid();
+            var name = new TextBlock { Text = folder.Name, TextTrimming = TextTrimming.CharacterEllipsis };
+            var indicator = new Grid { Height = 4 };
+            double share = (double)folder.Bytes / maximum;
+            indicator.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(share, GridUnitType.Star) });
+            indicator.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1 - share, GridUnitType.Star) });
+            indicator.Children.Add(new Border
+            {
+                Background = new SolidColorBrush(_palette[i % _palette.Length]),
+                CornerRadius = new CornerRadius(2)
+            });
+            var labels = new StackPanel { Spacing = 5 };
+            labels.Children.Add(name);
+            labels.Children.Add(indicator);
+            Put(content, labels, 1);
+            Put(content, new TextBlock
+            {
+                Text = Delta(folder.Bytes),
+                FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
+                VerticalAlignment = VerticalAlignment.Center
+            }, 2);
+            Put(content, new FontIcon { Glyph = "\uE73E", FontSize = 13 }, 3);
             var row = new Button
             {
+                Style = (Style)Application.Current.Resources["SubtleButtonStyle"],
+                Padding = new Thickness(3, 5, 12, 5),
                 HorizontalAlignment = HorizontalAlignment.Stretch,
-                HorizontalContentAlignment = HorizontalAlignment.Left,
-                Content = Note($"{Delta(folder.Bytes)}    {(folder.Name == folder.Path || folder.Path is "." or "" ? folder.Name : folder.Path)}")
+                HorizontalContentAlignment = HorizontalAlignment.Stretch,
+                Tag = folder,
+                Content = content
             };
+            AutomationProperties.SetAutomationId(row, $"Growth{i}");
+            AutomationProperties.SetName(row, $"{folder.Name}  {Delta(folder.Bytes)}");
+            ToolTipService.SetToolTip(row, folder.Path.Length > 0 ? folder.Path : folder.Name);
             row.Click += (_, _) => SelectFolder(folder);
             GrowthRows.Children.Add(row);
         }
@@ -139,10 +219,22 @@ public sealed partial class MainWindow
         _selected = folder;
         FolderName.Text = folder.Name;
         FolderDelta.Text = Delta(folder.Bytes);
-        FolderValues.Text = folder.Before is long before && folder.After is long after
-            ? $"Было {Size(before)}\nСтало {Size(after)}"
-            : "Суммарный прирост остальных папок";
-        FolderPath.Text = folder.Path == "." || folder.Path == folder.Name ? "" : folder.Path;
+        FolderBefore.Text = folder.Before is long before ? Size(before) : "—";
+        FolderAfter.Text = folder.After is long after ? Size(after) : "—";
+        FolderPath.Text = folder.Path switch
+        {
+            "" => "Суммарный прирост остальных папок",
+            "." => "Файлы в корне",
+            _ => folder.Path.Replace('/', '\\')
+        };
+        foreach (Button row in GrowthRows.Children)
+        {
+            bool selected = ReferenceEquals(row.Tag, folder);
+            var content = (Grid)row.Content;
+            content.Children[^1].Opacity = selected ? 1 : 0;
+            row.Background = selected ? new SolidColorBrush(Color.FromArgb(36, 54, 158, 238)) : null;
+        }
+
         foreach (Button button in Tiles.Children)
         {
             button.BorderThickness = new Thickness(ReferenceEquals(button.Tag, folder) ? 3 : 0);
@@ -172,7 +264,11 @@ public sealed partial class MainWindow
         }
 
         // Делим длинную сторону по весу двух групп, близких по сумме.
-        double total = _folders[start..end].Sum(item => item.Bytes);
+        double total = 0;
+        for (int i = start; i < end; i++)
+        {
+            total += _folders[i].Bytes;
+        }
         double weight = _folders[start].Bytes;
         int split = start + 1;
         while (split < end - 1 && weight + _folders[split].Bytes / 2.0 < total / 2)
@@ -203,9 +299,16 @@ public sealed partial class MainWindow
         }
 
         var folder = _folders[index];
-        Color[] colors = [Color.FromArgb(255, 0, 95, 169), Color.FromArgb(255, 0, 112, 115),
-            Color.FromArgb(255, 85, 82, 156), Color.FromArgb(255, 48, 96, 139), Color.FromArgb(255, 134, 73, 113)];
         string label = $"{folder.Name}\n{Delta(folder.Bytes)}";
+        var caption = new TextBlock
+        {
+            Text = rect.Height < 54 || rect.Width < 89 ? folder.Name : label,
+            Margin = new Thickness(6, 0, 0, 6),
+            FontSize = rect.Width < 100 ? 12 : 14,
+            FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
+            TextTrimming = TextTrimming.CharacterEllipsis,
+            MaxWidth = Math.Max(0, rect.Width - 16)
+        };
         var tile = new Button
         {
             Width = rect.Width - 3,
@@ -213,15 +316,17 @@ public sealed partial class MainWindow
             MinHeight = 0,
             MinWidth = 0,
             Padding = new Thickness(0),
-            Background = new SolidColorBrush(colors[index % colors.Length]),
+            Background = new SolidColorBrush(_palette[index % _palette.Length]),
             Foreground = new SolidColorBrush(Colors.White),
             BorderBrush = new SolidColorBrush(Colors.White),
             BorderThickness = new Thickness(_selected == folder ? 3 : 0),
-            Content = rect.Width > 70 && rect.Height > 58
-                ? new TextBlock { Text = label, TextTrimming = TextTrimming.CharacterEllipsis, MaxWidth = rect.Width - 14 }
-                : null,
+            HorizontalContentAlignment = HorizontalAlignment.Left,
+            VerticalContentAlignment = VerticalAlignment.Bottom,
+            CornerRadius = new CornerRadius(5),
+            Content = rect.Width >= 54 && rect.Height >= 34 ? caption : null,
             Tag = folder
         };
+        AutomationProperties.SetAutomationId(tile, $"Tile{index}");
         AutomationProperties.SetName(tile, label);
         ToolTipService.SetToolTip(tile, label);
         tile.Click += (_, _) => SelectFolder(folder);

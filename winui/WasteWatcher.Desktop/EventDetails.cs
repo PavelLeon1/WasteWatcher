@@ -16,12 +16,13 @@ public sealed partial class MainWindow
     private CancellationTokenSource? _eventRead;
     private bool _inEvent;
     private double _eventsOffset;
+    private int _episodesShown;
 
     private void MoreEpisodesClick(object sender, RoutedEventArgs args)
     {
         if (_data is Dashboard data && !_loading)
         {
-            AppendEpisodes(data.Losses);
+            AppendEpisodes(data);
         }
     }
 
@@ -30,42 +31,66 @@ public sealed partial class MainWindow
         return Stamp(at, Stamp(loss.Start, "yyyyMMdd") == Stamp(at, "yyyyMMdd") ? "HH:mm:ss" : "dd.MM HH:mm:ss");
     }
 
-    private void AppendEpisodes(Loss[] losses)
+    private void AppendEpisodes(Dashboard data)
     {
+        Loss[] losses = data.Losses;
         // Для длинного периода создаём элементы списка по мере просмотра.
-        int next = Episodes.Children.Count;
+        int next = _episodesShown;
         foreach (Loss loss in losses.Skip(next).Take(8))
         {
             string recovery = loss.Recovered is double at
                 ? $"Вернулось ≥ 90 % к {EventTime(loss, at)}"
                 : "Быстрый возврат не отмечен";
-            var row = new Grid { ColumnSpacing = 12 };
-            row.ColumnDefinitions.Add(new ColumnDefinition());
-            row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-            var label = Note($"{Stamp(loss.Start, "dd.MM HH:mm:ss")} — {EventTime(loss, loss.MinimumAt)}     −{Size(loss.Bytes)}");
-            var extra = Note(recovery);
-            extra.Opacity = 0.75;
-            extra.FontSize = 13;
+            var row = RowGrid();
+            var stamp = Note(Stamp(loss.Start, "dd.MM  HH:mm"));
+            stamp.Opacity = 0.8;
+            stamp.FontSize = 13;
             var text = new StackPanel { Spacing = 3 };
-            text.Children.Add(label);
-            text.Children.Add(extra);
-            var arrow = new FontIcon { Glyph = "\uE76C", FontSize = 13 };
-            Grid.SetColumn(arrow, 1);
-            row.Children.Add(text);
-            row.Children.Add(arrow);
+            text.Children.Add(stamp);
+            text.Children.Add(Note(recovery));
+            if (data.Reports?.Any(report => MatchesEvent(report, loss)) == true)
+            {
+                text.Children.Add(new TextBlock { Text = "Есть замер по программам", FontSize = 12, Opacity = 0.8 });
+            }
+
+            var symbol = new FontIcon
+            {
+                Glyph = loss.Recovered.HasValue ? "\uE73E" : "\uE74B",
+                FontSize = 16,
+                Foreground = new Microsoft.UI.Xaml.Media.SolidColorBrush(loss.Recovered.HasValue
+                    ? Windows.UI.Color.FromArgb(255, 35, 169, 124) : Windows.UI.Color.FromArgb(255, 35, 148, 209))
+            };
+            Put(row, new Border
+            {
+                Width = 32,
+                Height = 32,
+                CornerRadius = new CornerRadius(7),
+                Background = new Microsoft.UI.Xaml.Media.SolidColorBrush(Windows.UI.Color.FromArgb(24, 42, 171, 146)),
+                Child = symbol
+            }, 0);
+            Put(row, text, 1);
+            Put(row, new TextBlock
+            {
+                Text = $"−{Size(loss.Bytes)}",
+                FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
+                VerticalAlignment = VerticalAlignment.Center
+            }, 2);
+            Put(row, new FontIcon { Glyph = "\uE76C", FontSize = 13 }, 3);
             var button = new Button
             {
                 Content = row,
+                Style = (Style)Application.Current.Resources["SubtleButtonStyle"],
                 HorizontalAlignment = HorizontalAlignment.Stretch,
                 HorizontalContentAlignment = HorizontalAlignment.Stretch,
                 Padding = new Thickness(14, 9, 14, 9)
             };
             AutomationProperties.SetAutomationId(button, $"Episode{next++}");
-            AutomationProperties.SetName(button, $"{label.Text}. {recovery}. Открыть детали");
+            AutomationProperties.SetName(button, $"{stamp.Text}, −{Size(loss.Bytes)}. {recovery}. Открыть детали");
             button.Click += async (_, _) => await OpenEventAsync(loss);
             Episodes.Children.Add(button);
         }
 
+        _episodesShown = next;
         MoreEpisodes.Visibility = next < losses.Length ? Visibility.Visible : Visibility.Collapsed;
     }
 
@@ -86,8 +111,10 @@ public sealed partial class MainWindow
         EventAccuracy.IsExpanded = false;
         SetFolders([]);
         EventAmount.Text = $"{Stamp(loss.Start, "dd.MM.yyyy")}   ·   Свободного места стало на {Size(loss.Bytes)} меньше";
-        EventTimes.Text = $"Начало {Stamp(loss.Start, "HH:mm:ss")}  ·  Свободно {Size(loss.FreeBefore)}\n" +
-            $"Порог 512 МиБ достигнут в {EventTime(loss, loss.Detected)}  ·  Минимум {Size(loss.FreeLow)} в {EventTime(loss, loss.MinimumAt)}";
+        BeforeLoss.Text = Size(loss.FreeBefore);
+        LowestFree.Text = Size(loss.FreeLow);
+        DetectedAt.Text = EventTime(loss, loss.Detected);
+        EventTimes.Text = $"Начало в {Stamp(loss.Start, "HH:mm:ss")}  ·  Минимум в {EventTime(loss, loss.MinimumAt)}";
         EventRecovery.Text = loss.Recovered is double at
             ? $"К {EventTime(loss, at)} вернулось не менее 90 % потерянного места."
             : "За 5 минут после достижения порога возврат 90 % места в доступных опросах не зафиксирован.";
@@ -185,6 +212,7 @@ public sealed partial class MainWindow
         EventPeriod.Text = $"Папки между снимками № {pair.Before.Number} и № {pair.After.Number}   ·   " +
             $"{Stamp(pair.Before.At)} — {Stamp(pair.After.At)}";
         var notes = new List<string>();
+        var caveats = new List<string>();
         if (loss.Recovered is double at && at <= pair.After.At)
         {
             notes.Add("Возврат места зафиксирован к завершению второго обхода. Временные файлы могли исчезнуть до замера.");
@@ -192,7 +220,7 @@ public sealed partial class MainWindow
 
         if (changes.ScanStart < loss.MinimumAt)
         {
-            notes.Add("Второй обход начался до минимума. Часть папок могла быть измерена раньше.");
+            caveats.Add("Второй обход начался до минимума. Часть папок могла быть измерена раньше.");
         }
 
         if (pair.Events > 1)
@@ -202,16 +230,23 @@ public sealed partial class MainWindow
 
         if (pair.Gaps > 0)
         {
-            notes.Add($"Перерывов в опросах между снимками — {pair.Gaps}.");
+            caveats.Add($"Перерывов в опросах между снимками — {pair.Gaps}.");
         }
 
-        notes.Add("Рост папок показан за весь интервал. Он не доказывает причину снижения.");
+        if (notes.Count == 0)
+        {
+            notes.Add("Рост папок показан за весь интервал. Он не доказывает причину снижения.");
+        }
         EventExplanation.Text = string.Join(" ", notes);
         EventBalance.Text = $"Занято на диске {Delta(changes.Change)}\nРост папок {Delta(changes.Grown)}" +
             $"   ·   Уменьшение {Delta(-changes.Shrunk)}\nВне сравнимых папок {Delta(changes.Residual)}\n" +
             LocalizeSizes($"{pair.Quality} {changes.Links}".TrimEnd());
+        if (caveats.Count > 0)
+        {
+            EventBalance.Text += "\n" + string.Join("\n", caveats);
+        }
         EventAccuracy.Visibility = Visibility.Visible;
-        SetFolders(changes.Items);
+        SetFolders(changes.Items, changes, pair.After.At);
         MapNote.Text = changes.Items.Length == 0
             ? "Между этими снимками в сравнимых папках роста нет."
             : $"Наибольший прирост за интервал — {changes.Items[0].Name}  {Delta(changes.Items[0].Bytes)}";
@@ -240,7 +275,8 @@ public sealed partial class MainWindow
         _eventRead?.Cancel();
         _eventRead = null;
         EventProgress.Visibility = BackToEvents.Visibility = EventPanel.Visibility = Visibility.Collapsed;
-        PickerBar.Visibility = Status.Visibility = MapNote.Visibility = Visibility.Visible;
-        SetFolders(_data?.Comparison?.Items ?? []);
+        PickerBar.Visibility = MapNote.Visibility = Visibility.Visible;
+        Status.Visibility = Status.Text.Length == 0 ? Visibility.Collapsed : Visibility.Visible;
+        SetFolders(_data?.Comparison?.Items ?? [], _data?.Comparison, _data?.At ?? 0);
     }
 }
