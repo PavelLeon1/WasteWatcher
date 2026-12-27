@@ -169,7 +169,8 @@ class BridgeTests(unittest.TestCase):
         self.assertTrue(data["points"][-1]["gap"])
         self.assertEqual(data["losses"], [dict(
             start=100, detected=160, minimumAt=220, freeBefore=5000 * MIB, freeLow=4200 * MIB,
-            bytes=800 * MIB, recovered=280, beforeKey=None, afterKey=data["choices"][0]["key"])])
+            bytes=800 * MIB, recovered=280, returnedBytes=800 * MIB,
+            beforeKey=None, afterKey=data["choices"][0]["key"])])
 
     def test_event_pair_encloses_the_actual_minimum_without_unpacking_history(self):
         self.db.save(self.snapshot(100, free=5000 * MIB))

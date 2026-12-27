@@ -10,7 +10,7 @@ import sys
 import time
 import zlib
 
-from . import diagnostic_history, history, observer_controls, views
+from . import diagnostic_history, explanations, history, observer_controls, views
 from .drops import DropWindow, GAP
 from .platform_io import checked_root
 from .scanning import Cancelled, LinkCoverage, SHARED, Snapshot, comparable_folders
@@ -88,11 +88,14 @@ def _read(directory, selection, now, compare=None, drive=None):
     return snaps, choices, position, samples, active
 
 
-def _movements(before, after):
+def _movements(before, after, measured):
     coverage = LinkCoverage()
+    breakdown = explanations.Breakdown(after.root)
     grown = shrunk = 0
     biggest = []
     for key, old, new, delta in comparable_folders(before, after, coverage=coverage):
+        if delta:
+            breakdown.add(key, delta)
         if delta < 0:
             shrunk -= delta
         elif delta > 0:
@@ -111,6 +114,7 @@ def _movements(before, after):
     if before.capacity is not None and after.capacity is not None:
         change += after.capacity - before.capacity
     return dict(start=before.finished, scanStart=after.started, change=change, grown=grown, shrunk=shrunk,
+                breakdown=breakdown.summary(before, after, change, measured),
                 residual=change - (grown - shrunk), items=items, links=views.link_notice(coverage))
 
 
@@ -120,19 +124,21 @@ def _timeline(samples, choices):
     for at, free in samples:
         new, returned = drops.observe(at, free)
         if new:
-            events.append([new, None])
+            events.append([new, None, None])
         if returned:
             events[-1][1] = at
+            events[-1][2] = min(returned.loss, free - returned.low)
     # Время окончания снимков идёт по убыванию. Подбираем границы по индексу,
     # без распаковки снимков. Минимум может наступить позже пересечения порога.
     times = [-item["at"] for item in choices]
     losses = []
-    for drop, recovered in reversed(events):
+    for drop, recovered, returned_bytes in reversed(events):
         left = bisect_left(times, -drop.start)
         right = bisect_right(times, -drop.minimum_at) - 1
         losses.append(dict(
             start=drop.start, detected=drop.detected, minimumAt=drop.minimum_at,
             freeBefore=drop.before, freeLow=drop.low, bytes=drop.loss, recovered=recovered,
+            returnedBytes=returned_bytes,
             beforeKey=choices[left]["key"] if left < len(times) else None,
             afterKey=choices[right]["key"] if right >= 0 else None))
     gaps = {b for (a, _), (b, _) in zip(samples, samples[1:]) if b - a > GAP}
@@ -172,7 +178,7 @@ def dashboard(directory, selection=None, *, compare=None, now=None, drive=None):
     extra = views.volume_extras(latest, measured)
     reference = history.read_volume_reference(directory, latest) if is_volume else None
     valid_balance = latest.capacity is not None and 0 <= latest.free <= latest.capacity - measured
-    comparison = _movements(before, latest) if before else None
+    comparison = _movements(before, latest, measured) if before else None
     drive = target.drive[:1].upper()
     reports = diagnostic_history.read(directory, drive, latest.volume) if is_volume else []
     try:

@@ -460,6 +460,12 @@
                                         </StackPanel>
                                     </Grid>
                                 <TextBlock x:Name="Residual" Style="{StaticResource Hint}" />
+                                <StackPanel x:Name="ReasonPanel" Spacing="8" Visibility="Collapsed">
+                                    <Border Height="1" Background="{ThemeResource DividerStrokeColorDefaultBrush}" Margin="0,3" />
+                                    <TextBlock x:Name="ReasonTitle" Style="{StaticResource Heading}" />
+                                    <StackPanel x:Name="ReasonRows" Spacing="7" />
+                                    <TextBlock x:Name="ReasonHint" Style="{StaticResource Hint}" />
+                                </StackPanel>
                                 <HyperlinkButton x:Name="ToMap" Content="Посмотреть папки  ›" Click="OpenMap" />
                             </StackPanel>
                         </Border>
@@ -517,6 +523,8 @@
                                         </StackPanel>
                                     </Grid>
                                     <TextBlock x:Name="EventTimes" Style="{StaticResource Hint}" />
+                                    <Border Height="1" Background="{ThemeResource DividerStrokeColorDefaultBrush}" Margin="0,5" />
+                                    <TextBlock x:Name="EventVerdict" Style="{StaticResource Heading}" AutomationProperties.LiveSetting="Polite" />
                                     <TextBlock x:Name="EventRecovery" Style="{StaticResource Hint}" />
                                     <TextBlock x:Name="EventTrace" TextWrapping="Wrap" IsTextSelectionEnabled="True"
                                                Visibility="Collapsed" />

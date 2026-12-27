@@ -343,13 +343,15 @@ public sealed partial class MainWindow : Window
     private void PresentComparison(Comparison? pair, double end)
     {
         SetFolders(pair?.Items ?? [], pair, end);
-        ChangeIcon.Glyph = pair?.Change switch
+        ChangeIcon.Glyph = pair?.Breakdown.FreeLoss switch
         {
             > 0 => "\uE74B",
             < 0 => "\uE74A",
             _ => "\uE946"
         };
         FlowLabel.Visibility = pair is null ? Visibility.Collapsed : Visibility.Visible;
+        ReasonPanel.Visibility = FlowLabel.Visibility;
+        ReasonRows.Children.Clear();
         ToMap.IsEnabled = _folders.Length > 0;
         if (pair is null)
         {
@@ -359,20 +361,21 @@ public sealed partial class MainWindow : Window
             return;
         }
 
-        ChangeLabel.Text = pair.Change switch
+        ChangeLabel.Text = pair.Breakdown.FreeLoss switch
         {
-            > 0 => $"С {Stamp(pair.Start)} занято на {Size(pair.Change)} больше",
-            < 0 => $"С {Stamp(pair.Start)} занято на {Size(-pair.Change)} меньше",
-            _ => "Занятое место на диске не изменилось"
+            > 0 => $"С {Stamp(pair.Start)} свободного места на {Size(pair.Breakdown.FreeLoss)} меньше",
+            < 0 => $"С {Stamp(pair.Start)} свободного места на {Size(-pair.Breakdown.FreeLoss)} больше",
+            _ => "Свободное место на диске не изменилось"
         };
-        Leader.Text = _folders.Length > 0
-            ? $"Больше всего выросла папка {_folders[0].Name}  {Delta(_folders[0].Bytes)}"
-            : "В сравнимых папках роста нет.";
+        PresentReasons(pair);
         Interval.Text = $"{Stamp(pair.Start)} — {Stamp(end)}";
         FlowGrowth.Text = Delta(pair.Grown);
         FlowShrink.Text = Delta(-pair.Shrunk);
         FlowChange.Text = Delta(pair.Change);
-        Residual.Text = $"Вне сравнимых папок {Delta(pair.Residual)}. {LocalizeSizes(pair.Links)}".TrimEnd();
+        // Если отдельных оценок нет, остаток уже виден в разбивке по категориям.
+        Residual.Text = pair.Breakdown.Volume && !pair.Breakdown.Estimates
+            ? LocalizeSizes(pair.Links)
+            : $"Вне сравнимых папок {Delta(pair.Residual)}. {LocalizeSizes(pair.Links)}".TrimEnd();
         ToolTipService.SetToolTip(Residual, "Системные данные, пропуски и изменения во время обхода.");
     }
 }

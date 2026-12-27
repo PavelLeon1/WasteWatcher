@@ -115,18 +115,17 @@ public sealed partial class MainWindow
         LowestFree.Text = Size(loss.FreeLow);
         DetectedAt.Text = EventTime(loss, loss.Detected);
         EventTimes.Text = $"Начало в {Stamp(loss.Start, "HH:mm:ss")}  ·  Минимум в {EventTime(loss, loss.MinimumAt)}";
-        EventRecovery.Text = loss.Recovered is double at
-            ? $"К {EventTime(loss, at)} вернулось не менее 90 % потерянного места."
-            : "За 5 минут после достижения порога возврат 90 % места в доступных опросах не зафиксирован.";
+        EventVerdict.Text = loss.Recovered.HasValue ? "Временное снижение" : "Причина снижения пока неизвестна";
+        EventRecovery.Text = RecoveryText(loss);
         PresentRelatedTrace(data, loss);
         EventPeriod.Text = "Изменения в папках";
-        EventExplanation.Text = "Сравниваем ближайшие полные снимки…";
+        EventExplanation.Text = "Сравниваем ближайшие снимки…";
         ShowPage();
         Scroller.ChangeView(null, 0, null, true);
         BackToEvents.Focus(FocusState.Programmatic);
         if (loss.BeforeKey is null || loss.AfterKey is null)
         {
-            EventExplanation.Text = "Нет двух полных снимков по обе стороны снижения. По опросам диска определить папку нельзя.";
+            EventExplanation.Text = "Нет двух снимков по обе стороны снижения. По опросам диска определить папку нельзя.";
             return;
         }
 
@@ -209,13 +208,14 @@ public sealed partial class MainWindow
     private void PresentEventPair(Loss loss, EventPair pair)
     {
         Comparison changes = pair.Changes;
+        EventVerdict.Text = ExplainEvent(loss, pair);
         EventPeriod.Text = $"Папки между снимками № {pair.Before.Number} и № {pair.After.Number}   ·   " +
             $"{Stamp(pair.Before.At)} — {Stamp(pair.After.At)}";
         var notes = new List<string>();
         var caveats = new List<string>();
         if (loss.Recovered is double at && at <= pair.After.At)
         {
-            notes.Add("Возврат места зафиксирован к завершению второго обхода. Временные файлы могли исчезнуть до замера.");
+            notes.Add($"Возврат зафиксирован к завершению второго обхода. Временные файлы могли исчезнуть до замера. Изменение занятого места за весь период {Delta(changes.Change)}.");
         }
 
         if (changes.ScanStart < loss.MinimumAt)

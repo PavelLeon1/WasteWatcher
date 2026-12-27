@@ -163,6 +163,8 @@ try {
     $homeTab = Wait-WindowElement HomeTab
     $homeTab.GetCurrentPattern([Windows.Automation.SelectionItemPattern]::Pattern).Select()
     Invoke-WindowButton Investigate
+    $null = Wait-WindowElement ReasonTitle 'Изменения по категориям'
+    $null = Wait-WindowElement ReasonHint '*по расположению файлов*'
     $null = Wait-WindowElement FlowGrowth '*3,1 ГиБ*'
     $null = Wait-WindowElement FlowShrink '*1,6 ГиБ*'
     $null = Wait-WindowElement TraceButton 'Начать замер'
@@ -182,6 +184,7 @@ try {
     $null = Wait-WindowElement EventPeriod '*№ 2*№ 3*'
     $null = Wait-WindowElement EventTimes '*Минимум*'
     $null = Wait-WindowElement EventRecovery '*не менее 90*'
+    $null = Wait-WindowElement EventVerdict 'Временное снижение*'
     $null = Wait-WindowElement EventTrace '*DemoWriter*'
     $null = Wait-WindowElement EventExplanation '*временные файлы*'
     $null = Wait-WindowElement FolderDelta '+850,0 МиБ'
@@ -195,6 +198,7 @@ try {
     Invoke-WindowButton Episode0
     $null = Wait-WindowElement EventPeriod '*№ 2*№ 3*'
     $null = Wait-WindowElement EventRecovery '*не зафиксирован*'
+    $null = Wait-WindowElement EventVerdict '*несколько снижений*'
     if (Get-WindowElements | Where-Object { $_.Current.AutomationId -eq 'EventTrace' }) {
         throw 'Осталась диагностика другого события'
     }
@@ -245,7 +249,7 @@ try {
     $events = Wait-WindowElement EventsTab
     $events.GetCurrentPattern([Windows.Automation.SelectionItemPattern]::Pattern).Select()
     Invoke-WindowButton Episode0
-    $null = Wait-WindowElement EventExplanation '*нет двух полных снимков*'
+    $null = Wait-WindowElement EventExplanation '*нет двух снимков*'
     if (Get-WindowElements | Where-Object { $_.Current.AutomationId -eq 'FolderDelta' }) {
         throw 'Остались данные другого события'
     }

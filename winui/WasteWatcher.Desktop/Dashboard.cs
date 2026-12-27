@@ -67,7 +67,10 @@ internal sealed record SnapshotChoice(string Key, double At, long Number)
 
 internal sealed record Comparison(
     double Start, double ScanStart, long Change, long Grown, long Shrunk, long Residual,
-    FolderGrowth[] Items, string Links);
+    FolderGrowth[] Items, string Links, ChangeBreakdown Breakdown);
+
+internal sealed record ChangeBreakdown(bool Volume, long FreeLoss, long? CapacityDelta, long Net,
+    long? Outside, bool Estimates, bool Partial, AllocationRow[] Groups);
 
 internal sealed record FolderGrowth(string Name, string Path, long? Before, long? After, long Bytes);
 
@@ -75,4 +78,4 @@ internal sealed record PointSample(double At, long Free, bool Gap);
 
 internal sealed record Loss(
     double Start, double Detected, double MinimumAt, long FreeBefore, long FreeLow,
-    long Bytes, double? Recovered, string? BeforeKey, string? AfterKey);
+    long Bytes, double? Recovered, long? ReturnedBytes, string? BeforeKey, string? AfterKey);
