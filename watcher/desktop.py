@@ -350,7 +350,7 @@ class Window:
         self.usage_area = ttk.Label(storage, style="Surface.TLabel")
         self.usage_area.pack(anchor="w")
         policy = ttk.Label(storage, style="Surface.TLabel",
-                           text="Если хватает места: до 6 ч все снимки, затем по часам до 48 ч и по дням до 30 суток.")
+                           text="При наличии места сохраняются все снимки за 6 ч, затем по часам до 48 ч и по дням до лимита профиля.")
         policy.pack(anchor="w")
         def wrap_usage(event):
             for label in (title, self.usage_label, self.usage_area, policy):

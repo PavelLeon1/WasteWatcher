@@ -1,6 +1,24 @@
 namespace WasteWatcher.Desktop;
 
-internal sealed record BridgeResponse(int Version, Dashboard? Data, DiskReport[]? Reports);
+internal sealed record BridgeResponse(int Version, Dashboard? Data, DiskReport[]? Reports, ObserverInfo? Observer);
+
+internal sealed record ObserverInfo(string Target, bool Available, bool Running, bool Fresh, double? Beat,
+    string Note, bool Legacy, bool Paused, double? Started, bool Login, string Startup, int Interval,
+    string Profile, bool Alerts, long? Loss, long Used, int Count, long Budget, int Days, long Database,
+    RecentSnapshot[] Recent, DriveStatus[] Drives, string Speed = "auto");
+
+internal sealed record DriveStatus(string Target, bool Available, string Note, long? Free, double? SampleAt,
+    long? Loss, RecentSnapshot[] Recent);
+
+internal sealed record RecentSnapshot(long Number, double At, ScanStats? Stats = null);
+
+internal sealed record ScanStats(long ElapsedMs, long CpuMs, long Measured, long Reused, long ReusedDirs,
+    long CacheBytes, ScanBaseline? Baseline)
+{
+    public string Kind => ReusedDirs > 0 ? "Инкрементальный" : "Полный";
+}
+
+internal sealed record ScanBaseline(long Number, long ElapsedMs, long CpuMs);
 
 internal sealed record DiskReport(string Drive, string Volume, double Start, double Low, long Drop,
     long Recovered, long Lost, long Skipped, long Missed, DiskCandidate[] Candidates);

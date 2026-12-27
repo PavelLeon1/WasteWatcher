@@ -81,7 +81,7 @@ class ScanCoverageTests(unittest.TestCase):
                   patch.object(scanning, "file_measure", wraps=scanning.file_measure) as measure):
                 snap = scanning.scan(root, root.with_name("private"))
             self.assertEqual(measure.call_count, 1)
-            self.assertEqual(measure.call_args.args[0], regular)
+            self.assertEqual(Path(measure.call_args.args[0]), regular)
             for entry in skipped:
                 entry.stat.assert_called_once_with(follow_symlinks=False)
             self.assertEqual(set(snap.folders), {"."})

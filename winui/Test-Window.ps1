@@ -1,5 +1,5 @@
 # Запуск из winui.test_window с отдельным хранилищем в tmp.
-param([Parameter(Mandatory)][string]$Directory, [switch]$Trace, [switch]$PreviewBuild, [switch]$Theme)
+param([Parameter(Mandatory)][string]$Directory, [switch]$Trace, [switch]$PreviewBuild, [switch]$Theme, [switch]$Controls, [string]$OtherDrive)
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes
 $exe = Join-Path $PSScriptRoot 'WasteWatcher.Desktop\bin\Release\net10.0-windows10.0.26100.0\win-x64\WasteWatcher.Desktop.exe'
@@ -68,12 +68,95 @@ function Select-OldestSnapshot {
     Invoke-Snapshot '13:00*№ 1'
 }
 
+function Select-WindowOption([string]$Id, [string]$Label) {
+    Write-Output "Выбор $Id ($Label)"
+    (Wait-WindowElement $Id).GetCurrentPattern([Windows.Automation.ExpandCollapsePattern]::Pattern).Expand()
+    Start-Sleep -Milliseconds 400
+    $items = Get-WindowElements | Where-Object {
+        $_.Current.Name -eq $Label -and $_.Current.ControlType -eq [Windows.Automation.ControlType]::ListItem
+    }
+    $item = $items | Where-Object { !$_.Current.IsOffscreen -and $_.Current.IsEnabled } | Select-Object -Last 1
+    if (!$item) { throw "В списке $Id отсутствует $Label" }
+    $item.GetCurrentPattern([Windows.Automation.SelectionItemPattern]::Pattern).Select()
+    Start-Sleep -Milliseconds 900
+}
+
 $process = Start-TestWindow
 try {
+    if ($OtherDrive) {
+        $null = Wait-WindowElement CapacityLabel '*70,7 ГиБ*'
+        Select-WindowOption DriveSelector "Диск ${OtherDrive}:"
+        $null = Wait-WindowElement CapacityLabel '*41,0 ГиБ*'
+        (Wait-WindowElement ObserverTab).GetCurrentPattern([Windows.Automation.SelectionItemPattern]::Pattern).Select()
+        $null = Wait-WindowElement "DriveStatus$OtherDrive" '*№ 4*'
+        Invoke-WindowButton "DriveHistory$OtherDrive"
+        $null = Wait-WindowElement CapacityLabel '*41,0 ГиБ*'
+        (Wait-WindowElement SettingsTab).GetCurrentPattern([Windows.Automation.SelectionItemPattern]::Pattern).Select()
+        (Wait-WindowElement "WatchDrive$OtherDrive").GetCurrentPattern([Windows.Automation.TogglePattern]::Pattern).Toggle()
+        Invoke-WindowButton PrimaryButton
+        Start-Sleep -Milliseconds 1200
+        (Wait-WindowElement HomeTab).GetCurrentPattern([Windows.Automation.SelectionItemPattern]::Pattern).Select()
+        $null = Wait-WindowElement CapacityLabel '*70,7 ГиБ*'
+        Write-Output 'Проверены переключение истории, переход к снимку и отключение дополнительного диска.'
+        return
+    }
+    if ($Controls) {
+        $null = Wait-WindowElement Status '*нет снимков*'
+        (Wait-WindowElement SettingsTab).GetCurrentPattern([Windows.Automation.SelectionItemPattern]::Pattern).Select()
+        $null = Wait-WindowElement AreaHint '*Локальная папка'
+        Select-WindowOption AreaChoice ("Диск " + [System.IO.Path]::GetPathRoot($directory).Substring(0, 2).ToUpperInvariant())
+        Invoke-WindowButton CloseButton
+        $null = Wait-WindowElement AreaHint '*Локальная папка'
+        Select-WindowOption RateChoice '2 часа'
+        Select-WindowOption SpeedChoice 'Щадящая'
+        Select-WindowOption PlanChoice 'Подробный'
+        $null = Wait-WindowElement StorageUsage '*448*'
+        Write-Output 'Настройки изменены'
+        (Wait-WindowElement ObserverTab).GetCurrentPattern([Windows.Automation.SelectionItemPattern]::Pattern).Select()
+        $null = Wait-WindowElement WatchHint '*Локальная папка'
+        Invoke-WindowButton CaptureButton
+        $null = Wait-WindowElement ObserverMessage 'Снимок сохранён.'
+        $null = Wait-WindowElement ScanHeading 'Полный обход*'
+        $null = Wait-WindowElement ScanMemory 'Не использован'
+        Invoke-WindowButton WatchToggle
+        $null = Wait-WindowElement WatchTitle 'Наблюдение активно'
+        Invoke-WindowButton WatchToggle
+        $null = Wait-WindowElement WatchTitle 'Наблюдение на паузе'
+        Start-Sleep -Milliseconds 3300
+        Invoke-WindowButton WatchToggle
+        $null = Wait-WindowElement WatchTitle 'Наблюдение активно'
+        Invoke-WindowButton StopButton
+        Invoke-WindowButton PrimaryButton
+        $null = Wait-WindowElement WatchTitle 'Наблюдение остановлено'
+        Write-Output 'Проверены скорость, профиль, интервал, ручной обход, запуск, пауза, продолжение и остановка.'
+        return
+    }
     $null = Wait-WindowElement CapacityLabel '*70,7 ГиБ*'
     Write-Output "Обзор доступен через $($timer.ElapsedMilliseconds) мс"
     $null = Wait-WindowElement ChartNote '*— 1'
     Assert-PickerLayout
+    (Wait-WindowElement ObserverTab).GetCurrentPattern([Windows.Automation.SelectionItemPattern]::Pattern).Select()
+    $null = Wait-WindowElement WatchTitle 'Наблюдение остановлено'
+    $null = Wait-WindowElement LastCapture '*№ 3'
+    $null = Wait-WindowElement ScanHeading 'Инкрементальный обход*№ 3'
+    $null = Wait-WindowElement ScanDuration '28,0 с'
+    $null = Wait-WindowElement ScanCpu '18,0 с'
+    $null = Wait-WindowElement ScanMemory '15,0 МиБ'
+    $null = Wait-WindowElement ScanSavings '*87,5*'
+    $null = Wait-WindowElement ScanReference '*№ 2*72,0*70,0*'
+    if ((Wait-WindowElement StartupSwitch).Current.IsEnabled) { throw 'Изолированный запуск допускает изменение автозагрузки' }
+    Invoke-WindowButton IntervalLink
+    $null = Wait-WindowElement StorageUsage '*384*'
+    foreach ($id in 'AreaChoice', 'RateChoice', 'SpeedChoice', 'PlanChoice', 'ThemeChoice') {
+        $combo = (Wait-WindowElement $id).GetCurrentPattern([Windows.Automation.ExpandCollapsePattern]::Pattern)
+        $combo.Expand()
+        Start-Sleep -Milliseconds 350
+        if ($combo.Current.ExpandCollapseState -ne 'Expanded') { throw "Список $id не раскрылся" }
+        $combo.Collapse()
+        Start-Sleep -Milliseconds 250
+    }
+    (Wait-WindowElement HomeTab).GetCurrentPattern([Windows.Automation.SelectionItemPattern]::Pattern).Select()
+    Write-Output 'Проверены наблюдатель, защита автозапуска, объём хранения и пять списков настроек.'
     Invoke-WindowButton ChartLoss1
     $null = Wait-WindowElement EventPeriod '*№ 2*№ 3*'
     Invoke-WindowButton BackToEvents
@@ -200,6 +283,10 @@ try {
             $key.Dispose()
         }
     }
+}
+catch {
+    Write-Output $_.ScriptStackTrace
+    throw
 }
 finally {
     Close-TestWindow

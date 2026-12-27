@@ -24,9 +24,10 @@ internal static class PythonBridge
         return project?.Parent?.Parent?.FullName ?? throw new DirectoryNotFoundException();
     }
 
-    public static async Task<Dashboard?> ReadAsync(string? snapshot, string? compare, CancellationToken cancellation)
+    public static async Task<Dashboard?> ReadAsync(string? snapshot, string? compare, CancellationToken cancellation,
+        string? drive = null)
     {
-        return (await RequestAsync(snapshot, compare, null, cancellation)).Data;
+        return (await RequestAsync(snapshot, compare, null, cancellation, drive: drive)).Data;
     }
 
     public static async Task<DiskReport[]> SaveAsync(string volume, JsonElement report, CancellationToken cancellation)
@@ -40,8 +41,21 @@ internal static class PythonBridge
         return result.Reports ?? throw new InvalidDataException();
     }
 
+    public static async Task<ObserverInfo> ObserverAsync(string action, string? target, object? value,
+        CancellationToken cancellation)
+    {
+        string payload = JsonSerializer.Serialize(new
+        {
+            action,
+            target,
+            value
+        }) + "\n";
+        var result = await RequestAsync(null, null, payload, cancellation, action);
+        return result.Observer ?? throw new InvalidDataException();
+    }
+
     private static async Task<BridgeResponse> RequestAsync(string? snapshot, string? compare,
-        string? payload, CancellationToken cancellation)
+        string? payload, CancellationToken cancellation, string? action = null, string? drive = null)
     {
         string root = ProjectRoot();
         string python = Path.Combine(root, ".venv", "Scripts", "python.exe");
@@ -64,7 +78,13 @@ internal static class PythonBridge
 
         if (payload is not null)
         {
-            start.ArgumentList.Add("--save-diagnostic");
+            start.ArgumentList.Add(action is null ? "--save-diagnostic" : "--observer");
+        }
+
+        if (drive is not null)
+        {
+            start.ArgumentList.Add("--drive");
+            start.ArgumentList.Add(drive);
         }
 
         if (snapshot is not null)
@@ -93,7 +113,11 @@ internal static class PythonBridge
 
         using Process process = Process.Start(start) ?? throw new InvalidOperationException();
         using var limit = CancellationTokenSource.CreateLinkedTokenSource(cancellation);
-        limit.CancelAfter(TimeSpan.FromSeconds(45));
+        bool capture = action == "capture";
+        if (!capture)
+        {
+            limit.CancelAfter(TimeSpan.FromSeconds(45));
+        }
         try
         {
             Task<string> output = process.StandardOutput.ReadToEndAsync(limit.Token);
@@ -101,7 +125,10 @@ internal static class PythonBridge
             if (payload is not null)
             {
                 await process.StandardInput.BaseStream.WriteAsync(Encoding.UTF8.GetBytes(payload), limit.Token);
-                process.StandardInput.Close();
+                if (!capture)
+                {
+                    process.StandardInput.Close();
+                }
             }
 
             await process.WaitForExitAsync(limit.Token).ConfigureAwait(false);
@@ -116,6 +143,11 @@ internal static class PythonBridge
             if (process.ExitCode == 3 && metric == "history_error=ExpiredSelection")
             {
                 throw new ExpiredSelectionException();
+            }
+
+            if (process.ExitCode == 5)
+            {
+                throw new ObserverBusyException();
             }
 
             if (process.ExitCode != 0)
@@ -133,7 +165,13 @@ internal static class PythonBridge
         }
         catch (OperationCanceledException)
         {
-            if (!process.HasExited)
+            if (capture)
+            {
+                // Закрытие канала отменяет сканирование, сохраняя атомарность записи SQLite.
+                process.StandardInput.Close();
+                await process.WaitForExitAsync().ConfigureAwait(false);
+            }
+            else if (!process.HasExited)
             {
                 process.Kill();
             }
@@ -141,4 +179,8 @@ internal static class PythonBridge
             throw;
         }
     }
+}
+
+internal sealed class ObserverBusyException : Exception
+{
 }

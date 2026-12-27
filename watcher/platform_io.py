@@ -136,6 +136,13 @@ if os.name == "nt":
     current_thread = api("GetCurrentThread", wt.HANDLE)
     tick_count = api("GetTickCount64", ct.c_ulonglong)
     set_thread_priority = api("SetThreadPriority", wt.BOOL, wt.HANDLE, ct.c_int)
+
+    class PowerStatus(ct.Structure):
+        _fields_ = [("ac", wt.BYTE), ("battery", wt.BYTE), ("percent", wt.BYTE),
+                    ("saver", wt.BYTE), ("remaining", wt.DWORD), ("full", wt.DWORD)]
+
+    power_status = api("GetSystemPowerStatus", wt.BOOL, ct.POINTER(PowerStatus))
+    system_times = api("GetSystemTimes", wt.BOOL, *(ct.POINTER(wt.FILETIME),) * 3)
     invalid = ct.c_void_p(-1).value
 
     class Basic(ct.Structure):
@@ -215,6 +222,30 @@ def signal_monitor(directory):
         close(handle)
 
 
+def load_sample(*, maximum_on_ac=False):
+    """Счётчики простоя и общего времени CPU, а также признак питания от сети."""
+    if os.name != "nt":
+        return None
+    power = PowerStatus()
+    if not power_status(ct.byref(power)):
+        return None
+    # На стационарных ПК состояние сети иногда неизвестно при явном отсутствии батареи.
+    mains = power.ac == 1 or (power.battery & 0xff) == 128
+    if mains and maximum_on_ac:
+        return 0, 0, True
+    if power.saver or (not mains and (power.ac != 0 or not 25 < power.percent <= 100)):
+        return None
+    idle, kernel_time, user = wt.FILETIME(), wt.FILETIME(), wt.FILETIME()
+    if not system_times(ct.byref(idle), ct.byref(kernel_time), ct.byref(user)):
+        return None
+
+    def ticks(value):
+        return value.dwHighDateTime << 32 | value.dwLowDateTime
+
+    # В GetSystemTimes простой уже входит в kernel_time.
+    return ticks(idle), ticks(kernel_time) + ticks(user), mains
+
+
 @contextmanager
 def background_priority():
     thread = current_thread() if os.name == "nt" else None
@@ -229,7 +260,7 @@ def background_priority():
 
 
 def native_path(path):
-    return "\\\\?\\" + str(path)
+    return "\\\\?\\" + os.fspath(path)
 
 
 def listed_attributes(path):

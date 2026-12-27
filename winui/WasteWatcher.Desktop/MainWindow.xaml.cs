@@ -10,6 +10,7 @@ public sealed partial class MainWindow : Window
     private readonly CancellationTokenSource _lifetime = new();
     private Dashboard? _data;
     private bool _loading;
+    private bool _awaitingFirst;
 
     public MainWindow()
     {
@@ -17,7 +18,11 @@ public sealed partial class MainWindow : Window
         Shell.RequestedTheme = ThemePreference.Read();
         ExtendsContentIntoTitleBar = true;
         SetTitleBar(DragArea);
-        Closed += (_, _) => _lifetime.Cancel();
+        Closed += (_, _) =>
+        {
+            _pollTimer.Stop();
+            _lifetime.Cancel();
+        };
         Shell.Loaded += Start;
     }
 
@@ -34,6 +39,7 @@ public sealed partial class MainWindow : Window
         AppWindow.MoveAndResize(new(bounds.X + (bounds.Width - width) / 2,
             bounds.Y + (bounds.Height - height) / 2, width, height));
         Navigation.SelectedItem = HomeTab;
+        StartObserverUpdates();
         await LoadAsync(null);
     }
 
@@ -50,6 +56,9 @@ public sealed partial class MainWindow : Window
         }
 
         _loading = true;
+        _awaitingFirst = false;
+        PendingCard.Visibility = Visibility.Collapsed;
+        DriveSelector.IsEnabled = false;
         Refresh.IsEnabled = Picker.IsEnabled = CompareButton.IsEnabled = ResetPeriod.IsEnabled = false;
         Progress.Visibility = Visibility.Visible;
         Status.Visibility = Visibility.Visible;
@@ -58,7 +67,7 @@ public sealed partial class MainWindow : Window
         var timer = Stopwatch.StartNew();
         try
         {
-            Dashboard? result = await PythonBridge.ReadAsync(key, compare, _lifetime.Token);
+            Dashboard? result = await PythonBridge.ReadAsync(key, compare, _lifetime.Token, _historyDrive);
             if (_lifetime.IsCancellationRequested)
             {
                 return;
@@ -67,9 +76,13 @@ public sealed partial class MainWindow : Window
             if (result is null)
             {
                 _data = null;
-                ObserverState.Text = "";
+                if (_observer is null)
+                {
+                    ObserverState.Text = "";
+                }
+                _awaitingFirst = true;
+                Status.Text = "Пока нет снимков. Первый снимок появится здесь после полного обхода.";
                 ShowPage();
-                Status.Text = "Пока нет снимков. Дождитесь полного обхода в WasteWatcher и нажмите «Обновить».";
                 return;
             }
 
@@ -78,14 +91,16 @@ public sealed partial class MainWindow : Window
             _data = result;
             ShowPage();
             SnapshotChoice selected = result.Choices[result.Position];
-            string area = result.IsVolume ? result.Area + "  ·  " : "";
+            string area = result.IsVolume && DriveSelector.Visibility != Visibility.Visible ? result.Area + "  ·  " : "";
             PickerLabel.Text = $"{area}№ {selected.Number}  ·  {DayLabel(selected, true)}  {Stamp(selected.At, "HH:mm")}";
             string full = $"{result.Area} · Снимок № {selected.Number} от {Stamp(result.At, "dd.MM.yyyy HH:mm:ss")}";
             ToolTipService.SetToolTip(Picker, full);
             Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(Picker, full);
-            ObserverState.Text = result.Active ? "Наблюдатель активен" : "Нет свежего отклика";
-            ToolTipService.SetToolTip(ObserverState, $"На момент загрузки в {DateTime.Now:HH:mm}");
-            UpdateObserver(result.Active);
+            if (_observer is null)
+            {
+                ObserverState.Text = result.Active ? "Наблюдатель активен" : "Нет свежего отклика";
+                UpdateObserver(result.Active);
+            }
             Status.Text = "";
             Status.Visibility = Visibility.Collapsed;
             Debug.WriteLine($"Snapshot loaded in {timer.ElapsedMilliseconds} ms");
@@ -129,13 +144,20 @@ public sealed partial class MainWindow : Window
                 Picker.IsEnabled = _data is not null;
                 Progress.Visibility = Visibility.Collapsed;
                 _loading = false;
+                DriveSelector.IsEnabled = true;
             }
         }
     }
 
     private void ToggleTheme(object sender, RoutedEventArgs args)
     {
-        Shell.RequestedTheme = Shell.ActualTheme == ElementTheme.Dark ? ElementTheme.Light : ElementTheme.Dark;
+        SetTheme(Shell.ActualTheme == ElementTheme.Dark ? ElementTheme.Light : ElementTheme.Dark);
+    }
+
+    private void SetTheme(ElementTheme theme)
+    {
+        Shell.RequestedTheme = theme;
+        ThemeChoice.SelectedIndex = (int)theme;
         ThemeWarning.Visibility = ThemePreference.Save(Shell.RequestedTheme)
             ? Visibility.Collapsed : Visibility.Visible;
     }
@@ -148,7 +170,7 @@ public sealed partial class MainWindow : Window
         Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(ThemeButton, action);
         AppWindow.TitleBar.ButtonForegroundColor = Shell.ActualTheme == ElementTheme.Dark
             ? Microsoft.UI.Colors.White : Microsoft.UI.Colors.Black;
-        UpdateObserver(_data?.Active == true);
+        UpdateObserver(_observer is { Fresh: true, Paused: false } || (_observer is null && _data?.Active == true));
         if (Home.Visibility == Visibility.Visible)
         {
             DrawChart();
@@ -180,18 +202,19 @@ public sealed partial class MainWindow : Window
     private void ContentSizeChanged(object sender, SizeChangedEventArgs args)
     {
         double width = args.NewSize.Width;
-        bool narrow = width < 635;
+        bool narrow = width < 750;
         if (width <= 0)
         {
             return;
         }
-        foreach (FrameworkElement element in new FrameworkElement[] { PickerBar, BackToEvents, Investigate })
+        foreach (FrameworkElement element in new FrameworkElement[] { PickerBar, BackToEvents, Investigate, ObserverBar })
         {
             Grid.SetRow(element, narrow ? 1 : 0);
             Grid.SetColumn(element, narrow ? 0 : 1);
         }
 
-        Picker.Width = Math.Clamp(width - 91, 145, 282);
+        Picker.Width = Math.Clamp(width - 207, 108, 282);
+        ResizeObserver(width);
         StackColumns(Split, width < 685);
         StackColumns(FlowLabel, width < 488);
         StackColumns(EventMetrics, width < 488);
@@ -214,6 +237,16 @@ public sealed partial class MainWindow : Window
             Heading.Text = item.Content.ToString();
             Title = $"WasteWatcher · {Heading.Text}";
             ShowPage();
+            _pollTimer.Interval = TimeSpan.FromSeconds(IsControlPage ? 15 : 60);
+            if (item == SettingsTab)
+            {
+                _ = LoadDrivesAsync();
+            }
+
+            if (IsControlPage && _pollTimer.IsEnabled)
+            {
+                _ = ReadObserverAsync();
+            }
             Scroller.ChangeView(null, 0, null, true);
         }
     }
@@ -227,6 +260,14 @@ public sealed partial class MainWindow : Window
         Events.Visibility = _inEvent ? Visibility.Collapsed : Page(EventsTab);
         Map.Visibility = _inEvent ? Visibility.Visible : Page(MapTab);
         Coverage.Visibility = Page(CoverageTab);
+        ObserverBar.Visibility = ObserverPage.Visibility = ReferenceEquals(Navigation.SelectedItem, ObserverTab)
+            ? Visibility.Visible : Visibility.Collapsed;
+        SettingsPage.Visibility = ReferenceEquals(Navigation.SelectedItem, SettingsTab) ? Visibility.Visible : Visibility.Collapsed;
+        HistoryStatus.Visibility = IsControlPage ? Visibility.Collapsed : Visibility.Visible;
+        UpdatePending();
+        ObserverMessage.Visibility = IsControlPage && ObserverMessage.Text.Length > 0
+            ? Visibility.Visible : Visibility.Collapsed;
+        PickerBar.Visibility = IsControlPage || _inEvent ? Visibility.Collapsed : Visibility.Visible;
         if (Home.Visibility == Visibility.Visible)
         {
             DrawChart();

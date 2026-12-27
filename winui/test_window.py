@@ -5,8 +5,11 @@ import json
 from pathlib import Path
 import subprocess
 import tempfile
+import time
 
 from watcher.history import History, PROJECT
+from watcher.observer_controls import configure, configure_drive, overview
+from watcher.platform_io import monitor_running, signal_monitor
 from watcher.scanning import MIB, Snapshot
 
 
@@ -18,9 +21,14 @@ def populate(directory):
     volume = str(Path(root).stat().st_dev)
 
     def save(end, free, sizes, *, capacity=250 * 1024 * MIB):
+        incremental = end > at
+        stats = dict(elapsed_ms=28000 if incremental else 100000, cpu_ms=18000 if incremental else 60000,
+                     measured=125 if incremental else 1000, reused=875 if incremental else 0,
+                     reused_dirs=40 if incremental else 0, cache_bytes=15 * MIB,
+                     speed="auto", background=1, power="mains")
         db.save(Snapshot(root, volume, end - 35, end, free=free * MIB, capacity=capacity,
                          folders={key: [size * MIB, size * MIB, 1] for key, size in sizes.items()},
-                         free_min=free * MIB, free_max=free * MIB))
+                         free_min=free * MIB, free_max=free * MIB), stats=stats)
 
     # Снижение до самого первого полного снимка. Карта для него недоступна.
     db.sample(root, volume, at - 86460, 76000 * MIB)
@@ -44,6 +52,8 @@ def populate(directory):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--theme", action="store_true", help="Проверить восстановление темы после перезапуска")
+    parser.add_argument("--controls", action="store_true", help="Проверить управление на отдельной папке")
+    parser.add_argument("--drives", action="store_true", help="Проверить переключение истории двух дисков")
     parser.add_argument("--preview-build", action="store_true", help="Использовать отдельную сборку bin/preview")
     parser.add_argument("--trace", action="store_true", help="Проверить живой сеанс ETW через UAC")
     args = parser.parse_args()
@@ -76,6 +86,40 @@ def main():
                 raise RuntimeError("Missing or incomplete process attribution")
         if path.read_bytes() != initial:
             raise RuntimeError("The test database changed")
+        if args.drives:
+            from watcher.platform_io import drive_type
+            other = next(Path(f"{letter}:/") for letter in "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+                         if drive_type(f"{letter}:/") == 3 and letter != PROJECT.drive[0])
+            configure_drive(directory, Path(PROJECT.anchor), str(other), True)
+            end = datetime(2026, 12, 21, 16, 5).timestamp()
+            History(directory, existing=True).save(Snapshot(
+                str(other), str(other.stat().st_dev), end - 20, end, free=41 * 1024 * MIB,
+                capacity=256 * 1024 * MIB, folders={".": [100 * MIB, 100 * MIB, 1]}))
+            subprocess.run([*command, "-OtherDrive", other.drive[0]], check=True, timeout=100)
+            info = overview(directory, True)
+            if len(info["drives"]) != 1 or info["count"] != 4:
+                raise RuntimeError("Detached drive or history mismatch")
+        if args.controls:
+            target = Path(tmp) / "Локальная папка"
+            target.mkdir()
+            source = target / "example.txt"
+            source.write_bytes(b"test" * 2048)
+            configure(directory, "area", str(target))
+            try:
+                subprocess.run([*command, "-Controls"], check=True, timeout=100)
+                state = overview(directory, True)
+                if (state["running"] or len(state["recent"]) < 2 or state["profile"] != "detailed"
+                        or state["interval"] != 7200 or state["speed"] != "quiet"):
+                    raise RuntimeError("Observer settings or snapshots missing")
+                if source.read_bytes() != b"test" * 2048:
+                    raise RuntimeError("The scanned file changed")
+            finally:
+                if monitor_running(directory):
+                    signal_monitor(directory)
+                    for _ in range(100):
+                        if not monitor_running(directory):
+                            break
+                        time.sleep(.1)
 
 
 if __name__ == "__main__":

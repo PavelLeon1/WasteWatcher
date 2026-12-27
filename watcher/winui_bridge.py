@@ -1,7 +1,6 @@
 """Read-only snapshots and opt-in diagnostic summaries for the Windows client."""
 import argparse
 from bisect import bisect_left, bisect_right
-from contextlib import closing
 import heapq
 import json
 import os
@@ -11,10 +10,10 @@ import sys
 import time
 import zlib
 
-from . import diagnostic_history, history, views
+from . import diagnostic_history, history, observer_controls, views
 from .drops import DropWindow, GAP
 from .platform_io import checked_root
-from .scanning import LinkCoverage, SHARED, Snapshot, comparable_folders
+from .scanning import Cancelled, LinkCoverage, SHARED, Snapshot, comparable_folders
 
 VERSION = 1
 LIMIT = 8
@@ -40,21 +39,18 @@ class ExpiredSelection(ValueError):
     """The selected snapshot is no longer available for the current area."""
 
 
-def _read(directory, selection, now, compare=None):
-    directory = checked_root(directory)
-    history.prepare(directory, existing=True)
-    path = directory / "history.sqlite3"
-    # History.__init__ also migrates the schema. This reader must never do so.
-    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=3)) as db:
-        db.execute("PRAGMA query_only=ON")
-        db.execute("PRAGMA trusted_schema=OFF")
-        db.execute("BEGIN")
-        if db.execute("PRAGMA application_id").fetchone()[0] != history.APP_ID:
-            raise ValueError("Foreign database")
+def _read(directory, selection, now, compare=None, drive=None):
+    with observer_controls.reader(directory) as db:
         state = db.execute("SELECT target,beat,stop FROM monitor WHERE id=1").fetchone()
         active = views.observer_fresh(state, now) and not state[2]
-        if active:
-            root = checked_root(state[0])
+        target = state[0] if active else history.preferences(db)[0]
+        if drive is not None:
+            volumes = {name: key for name, key, _ in history.extra_drives(db, target)}
+            if drive not in volumes:
+                raise ExpiredSelection()
+            area = os.path.normcase(drive), volumes[drive]
+        elif target:
+            root = checked_root(target)
             area = os.path.normcase(str(root)), str(root.stat().st_dev)
         else:
             area = db.execute("SELECT target,volume FROM snaps ORDER BY at DESC,id DESC LIMIT 1").fetchone()
@@ -162,8 +158,8 @@ def _coverage(snap, measured, extras, reference):
                 windows=windows)
 
 
-def dashboard(directory, selection=None, *, compare=None, now=None):
-    raw = _read(directory, selection, time.time() if now is None else now, compare)
+def dashboard(directory, selection=None, *, compare=None, now=None, drive=None):
+    raw = _read(directory, selection, time.time() if now is None else now, compare, drive)
     if raw is None:
         return None
     snaps, choices, position, samples, active = raw
@@ -200,11 +196,20 @@ def main():
     parser.add_argument("--directory", type=Path)
     parser.add_argument("--snapshot")
     parser.add_argument("--compare")
+    parser.add_argument("--drive")
     parser.add_argument("--save-diagnostic", action="store_true")
+    parser.add_argument("--observer", action="store_true")
     args = parser.parse_args()
     start = time.perf_counter()
     try:
         directory = args.directory or default_directory()
+        if args.observer:
+            raw = sys.stdin.buffer.readline(65537)
+            if len(raw) > 65536 or not raw.endswith(b"\n"):
+                raise ValueError("Invalid request")
+            result = observer_controls.request(directory, json.loads(raw), args.directory is not None)
+            print(json.dumps(dict(version=VERSION, observer=result), allow_nan=False))
+            return 0
         if args.save_diagnostic:
             raw = sys.stdin.buffer.read(65537)
             if len(raw) > 65536:
@@ -213,7 +218,11 @@ def main():
             reports = diagnostic_history.save(directory, request["report"], request["volume"])
             print(json.dumps(dict(version=VERSION, reports=reports), allow_nan=False))
             return 0
-        data = dashboard(directory, args.snapshot, compare=args.compare)
+        data = dashboard(directory, args.snapshot, compare=args.compare, drive=args.drive)
+    except Cancelled:
+        return 4
+    except history.Busy:
+        return 5
     except ExpiredSelection:
         print("history_error=ExpiredSelection", file=sys.stderr)
         return 3

@@ -12,6 +12,7 @@ import zlib
 from dataclasses import dataclass
 from pathlib import Path
 
+from . import usn
 from .platform_io import checked_directory, checked_root, indirect, signal_monitor
 from .recovery import StorageOffline, error_code, offline, retry, sqlite_reopen, storage_full, transient
 from .retention import HOUR, LIFETIME, Record, prune_ids
@@ -23,8 +24,44 @@ SIGNATURE = "WasteWatcher local data v1\n"
 APP_ID = 0x57535431
 LOG = logging.getLogger("wastewatcher")
 SNAPSHOT_BUDGET = 384 * MIB
+INTERVALS = (1800, 3600, 7200, 14400)
+SPEEDS = ("auto", "adaptive", "quiet")
 DATABASE_LIMIT = 512 * MIB
 CAPACITY_HEADROOM = 8 * MIB
+
+
+def scan_speed(db):
+    if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='watch_speed'").fetchone():
+        row = db.execute("SELECT speed FROM watch_speed WHERE id=1").fetchone()
+        if row and row[0] in SPEEDS:
+            return row[0]
+    return "auto"
+
+
+def retention_limits(profile):
+    # Сбалансированный режим совпадает с форматом прежних версий.
+    return {"compact": (192 * MIB, 14 * 86400), "balanced": (SNAPSHOT_BUDGET, LIFETIME),
+            "detailed": (448 * MIB, 60 * 86400)}[profile]
+
+
+def preferences(db):
+    if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='watch_options'").fetchone():
+        row = db.execute("SELECT target,interval,profile,alerts FROM watch_options WHERE id=1").fetchone()
+        if row:
+            target, interval, profile, alerts = row
+            if interval not in INTERVALS or profile not in ("compact", "balanced", "detailed") or alerts not in (0, 1):
+                raise ValueError("Invalid observer settings")
+            return target, interval, profile, bool(alerts)
+    return None, 3600, "balanced", True
+
+
+def extra_drives(db, primary):
+    """Состав наблюдения привязан к основной области. Базы старых версий читаются без миграции."""
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='watch_drives'").fetchone():
+        return []
+    return db.execute("""SELECT target,volume,note FROM watch_drives
+                         WHERE owner=? AND enabled=1 ORDER BY target LIMIT 25""",
+                      (os.path.normcase(str(primary)),)).fetchall()
 
 
 @dataclass(frozen=True)
@@ -163,12 +200,24 @@ class History:
                     id INTEGER PRIMARY KEY, target TEXT, volume TEXT, at REAL, body BLOB);
                 CREATE INDEX IF NOT EXISTS snap_time ON snaps(target, volume, at);
                 CREATE INDEX IF NOT EXISTS snap_expiry ON snaps(at);
+                CREATE TABLE IF NOT EXISTS scan_stats(
+                    id INTEGER PRIMARY KEY REFERENCES snaps(id) ON DELETE CASCADE,
+                    elapsed_ms INTEGER, cpu_ms INTEGER, measured INTEGER, reused INTEGER,
+                    reused_dirs INTEGER, cache_bytes INTEGER, speed TEXT, background INTEGER, power TEXT);
                 CREATE TABLE IF NOT EXISTS samples(target TEXT, volume TEXT, at REAL, free INTEGER);
                 CREATE INDEX IF NOT EXISTS sample_time ON samples(target, volume, at);
                 CREATE INDEX IF NOT EXISTS sample_expiry ON samples(at);
                 CREATE TABLE IF NOT EXISTS monitor(
                     id INTEGER PRIMARY KEY CHECK(id=1), target TEXT, beat REAL, stop INTEGER);
                 CREATE TABLE IF NOT EXISTS monitor_note(id INTEGER PRIMARY KEY CHECK(id=1), note TEXT);
+                CREATE TABLE IF NOT EXISTS watch_options(
+                    id INTEGER PRIMARY KEY CHECK(id=1), target TEXT, interval INTEGER, profile TEXT, alerts INTEGER);
+                CREATE TABLE IF NOT EXISTS watch_speed(id INTEGER PRIMARY KEY CHECK(id=1), speed TEXT);
+                CREATE TABLE IF NOT EXISTS watch_session(
+                    id INTEGER PRIMARY KEY CHECK(id=1), beat REAL, paused INTEGER, login INTEGER, started REAL);
+                CREATE TABLE IF NOT EXISTS watch_drives(
+                    owner TEXT NOT NULL, target TEXT NOT NULL, volume TEXT NOT NULL,
+                    enabled INTEGER NOT NULL, note TEXT NOT NULL, PRIMARY KEY(owner,target)) WITHOUT ROWID;
             """)
 
         info = self.path.lstat()
@@ -202,6 +251,7 @@ class History:
             self._checked_storage(create=create)
             page_size = db.execute("PRAGMA page_size").fetchone()[0]
             db.execute(f"PRAGMA max_page_count={DATABASE_LIMIT // page_size}")
+            db.execute("PRAGMA foreign_keys=ON")
             with db:
                 yield db
         except sqlite3.DatabaseError:
@@ -218,21 +268,22 @@ class History:
                        MIN(at) FILTER (WHERE target=?1 AND volume=?2),
                        MAX(at) FILTER (WHERE target=?1 AND volume=?2)
                 FROM snaps""", (os.path.normcase(str(root)), volume)).fetchone()
-        return HistoryUsage(total, SNAPSHOT_BUDGET, count, area_count, oldest, newest)
+            budget, _ = retention_limits(preferences(db)[2])
+        return HistoryUsage(total, budget, count, area_count, oldest, newest)
 
     @staticmethod
-    def _expire(db, now):
+    def _expire(db, now, lifetime):
         # Both DELETEs are indexed and acquire the write lock before planning.
-        cutoff = (now - LIFETIME,)
+        cutoff = (now - lifetime,)
         db.execute("DELETE FROM snaps WHERE at < ?", cutoff)
         db.execute("DELETE FROM samples WHERE at < ?", cutoff)
 
     @staticmethod
-    def _thin(db, now, incoming=None):
+    def _thin(db, now, incoming, budget):
         rows = [Record(*row) for row in db.execute("SELECT id,target,volume,at,length(body) FROM snaps")]
         if incoming is not None:
             rows.append(incoming)
-        remove = prune_ids(rows, now, SNAPSHOT_BUDGET, incoming.key if incoming else None)
+        remove = prune_ids(rows, now, budget, incoming.key if incoming else None)
         db.executemany("DELETE FROM snaps WHERE id=?", ((key,) for key in remove))
 
     @staticmethod
@@ -283,7 +334,7 @@ class History:
     def sample(self, root, volume, at, free):
         self._poll(at, (os.path.normcase(str(root)), volume, at, free))
 
-    def _poll(self, at, sample=None, body=None):
+    def _poll(self, at, sample=None, body=None, stats=None):
         thin = body is not None or at >= self._next_thinning
         # SQLITE_FULL may undo the whole transaction. Re-plan under a fresh
         # lock. First try with comparison pairs protected; only relax that
@@ -300,11 +351,12 @@ class History:
                     if body is not None:
                         key = db.execute("SELECT COALESCE(MAX(id), 0) + 1 FROM snaps").fetchone()[0]
                         incoming = Record(key, sample[0], sample[1], at, len(body))
-                    self._expire(db, at)
+                    budget, lifetime = retention_limits(preferences(db)[2])
+                    self._expire(db, at, lifetime)
                     if thin:
-                        self._thin(db, at, incoming)
+                        self._thin(db, at, incoming, budget)
                     if sample is not None:
-                        self._insert(db, sample, incoming, body, attempt, reclaim)
+                        self._insert(db, sample, incoming, body, attempt, reclaim, stats)
                         committing = True
                 break
             except (sqlite3.DatabaseError, OSError, StorageOffline) as exc:
@@ -320,7 +372,7 @@ class History:
         if thin:
             self._next_thinning = at + HOUR
 
-    def _insert(self, db, sample, incoming, body, attempt, reclaim):
+    def _insert(self, db, sample, incoming, body, attempt, reclaim, stats=None):
         target, volume, at, _ = sample
         page_size = db.execute("PRAGMA page_size").fetchone()[0]
         limit = db.execute("PRAGMA max_page_count").fetchone()[0]
@@ -331,6 +383,8 @@ class History:
         sizes = [scope, scope]
         if incoming is not None:
             sizes.extend([scope, scope + len(body)])
+            if stats:
+                sizes.append(128)
         overflow = sum(size // payload for size in sizes)
         bound = overflow + 4 * len(sizes)
         if reclaim:
@@ -342,6 +396,10 @@ class History:
             if incoming is not None:
                 db.execute("INSERT INTO snaps(id,target,volume,at,body) VALUES(?,?,?,?,?)",
                            (incoming.key, target, volume, at, body))
+                if stats:
+                    db.execute("""INSERT OR REPLACE INTO scan_stats VALUES(
+                        :id,:elapsed_ms,:cpu_ms,:measured,:reused,:reused_dirs,:cache_bytes,:speed,:background,:power)""",
+                               dict(stats, id=incoming.key))
         except sqlite3.DatabaseError as exc:
             # Do not retry arbitrary disk, integrity or COMMIT errors.
             if attempt >= 2 or free > bound or not storage_full(exc):
@@ -363,24 +421,24 @@ class History:
         with self.connection() as db:
             return tuple(db.execute(query + order + " LIMIT 1", args).fetchone() for order in ("ASC", "DESC"))
 
-    def save(self, snap, *, stop=None):
+    def save(self, snap, *, stop=None, stats=None):
         target = os.path.normcase(snap.root)
         started = time.perf_counter()
         body = zlib.compress(json.dumps(snap.data(), ensure_ascii=True, separators=(",", ":")).encode(), 3)
         packed = time.perf_counter()
         if stop is None:
-            self._store(snap, target, body)
+            self._store(snap, target, body, stats)
         else:
-            retry(stop, "snapshot", self._store, snap, target, body,
+            retry(stop, "snapshot", self._store, snap, target, body, stats,
                   recover_storage=True, reopen_once=True)
         LOG.info("snapshot saved bytes=%d pack_s=%.3f store_s=%.3f",
                  len(body), packed - started, time.perf_counter() - packed)
 
-    def _store(self, snap, target, body):
+    def _store(self, snap, target, body, stats=None):
         now = snap.finished
         if len(body) > SNAPSHOT_BUDGET:
             raise ValueError(f"Снимок превышает локальный лимит истории {SNAPSHOT_BUDGET // MIB} МиБ.")
-        self._poll(now, (target, snap.volume, now, snap.free), body)
+        self._poll(now, (target, snap.volume, now, snap.free), body, stats)
 
     def index(self, root, volume, start=0, end=float("inf"), *, last_two=False):
         order = "at DESC,id DESC LIMIT 2" if last_two else "at,id"
@@ -397,15 +455,43 @@ class History:
         return Snapshot(**json.loads(zlib.decompress(row[0])))
 
     def capture(self, root, cancelled=lambda: False, progress=lambda files, folders: None, *,
-                pace=None, stop=None, diagnostic=None):
+                pace=None, stop=None, diagnostic=None, expected_volume=None, cache=None):
         with exclusive(self.directory / "scan.lock"):
+            if expected_volume and str(checked_root(root).stat().st_dev) != expected_volume:
+                raise Cancelled()
             LOG.info("scan started")
-            result = scan(root, self.directory, cancelled, progress, pace)
+            started, cpu = time.perf_counter(), time.thread_time()
+            stats = {"measured": 0}
+            run = None
+            if cache is not None:
+                root, info = checked_directory(root)
+                run = cache.begin(root, info, cancelled)
+            try:
+                result = scan(root, self.directory, cancelled, progress, pace, journal=run, counters=stats)
+                if run and not run.finish(root):
+                    if run.reused:
+                        result = scan(root, self.directory, cancelled, progress, pace, counters=stats)
+                    run = None
+            except usn.InvalidJournal as exc:
+                usn.failure(exc)
+                run = None
+                result = scan(root, self.directory, cancelled, progress, pace, counters=stats)
+            # Время обхода включает USN и возможный повтор, без диагностики и записи БД.
+            stats.update(elapsed_ms=round((time.perf_counter() - started) * 1000),
+                         cpu_ms=round((time.thread_time() - cpu) * 1000),
+                         reused=run.reused_files if run else 0, reused_dirs=run.reused if run else 0,
+                         cache_bytes=run.rows.storage_bytes() if run else 0,
+                         speed=getattr(pace, "speed", "manual"), background=int(stop is not None),
+                         power=getattr(pace, "power", "unknown"))
+            if expected_volume and result.volume != expected_volume:
+                raise Cancelled()
             if diagnostic and not cancelled():
                 diagnostic(result, cancelled)
             if cancelled():
                 raise Cancelled()
-            self.save(result, stop=stop)
+            self.save(result, stop=stop, stats=stats)
+            if cache is not None:
+                cache.last = run
             if result.diagnostic:
                 self._remember_report(result)
             return result
@@ -441,8 +527,17 @@ class History:
 
     def monitor_state(self):
         with self.connection() as db:
-            return db.execute("""SELECT target,beat,stop,COALESCE(note,'')
-                                 FROM monitor LEFT JOIN monitor_note USING(id) WHERE id=1""").fetchone()
+            state = db.execute("""SELECT monitor.target,monitor.beat,stop,COALESCE(note,''),
+                                 COALESCE(paused,0),watch_options.interval
+                                 FROM monitor LEFT JOIN monitor_note USING(id)
+                                 LEFT JOIN watch_session USING(id,beat)
+                                 LEFT JOIN watch_options USING(id) WHERE id=1""").fetchone()
+            return (*state, extra_drives(db, state[0]), scan_speed(db)) if state else None
+
+    def drive_note(self, primary, root, text):
+        with self.connection() as db:
+            db.execute("UPDATE watch_drives SET note=? WHERE owner=? AND target=? AND enabled=1",
+                       (text, os.path.normcase(str(primary)), str(root)))
 
     def note(self, text):
         with self.connection() as db:

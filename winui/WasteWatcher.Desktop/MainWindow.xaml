@@ -8,6 +8,25 @@
     </Window.SystemBackdrop>
     <Grid x:Name="Shell" RowDefinitions="Auto,*" RequestedTheme="Default">
         <Grid.Resources>
+            <Style x:Key="ChoiceItem" TargetType="ComboBoxItem" BasedOn="{StaticResource DefaultComboBoxItemStyle}">
+                <Setter Property="Padding" Value="14,8" />
+                <Setter Property="Margin" Value="4,2" />
+                <Setter Property="MinHeight" Value="38" />
+                <Setter Property="CornerRadius" Value="5" />
+                <Setter Property="HorizontalContentAlignment" Value="Stretch" />
+            </Style>
+            <Style TargetType="ComboBox" BasedOn="{StaticResource DefaultComboBoxStyle}">
+                <Setter Property="ItemContainerStyle" Value="{StaticResource ChoiceItem}" />
+                <Setter Property="CornerRadius" Value="6" />
+                <Setter Property="MinHeight" Value="36" />
+                <Setter Property="MaxDropDownHeight" Value="336" />
+                <Setter Property="HorizontalContentAlignment" Value="Stretch" />
+            </Style>
+            <Style x:Key="TimeItem" TargetType="ListViewItem" BasedOn="{StaticResource DefaultListViewItemStyle}">
+                <Setter Property="Padding" Value="12,7" />
+                <Setter Property="Margin" Value="2" />
+                <Setter Property="CornerRadius" Value="5" />
+            </Style>
             <Style x:Key="Card" TargetType="Border">
                 <Setter Property="Background" Value="{ThemeResource CardBackgroundFillColorDefaultBrush}" />
                 <Setter Property="BorderBrush" Value="{ThemeResource CardStrokeColorDefaultBrush}" />
@@ -61,6 +80,13 @@
                 <NavigationViewItem x:Name="CoverageTab" Content="Охват замера">
                     <NavigationViewItem.Icon><FontIcon Glyph="&#xEA18;" /></NavigationViewItem.Icon>
                 </NavigationViewItem>
+                <NavigationViewItemSeparator />
+                <NavigationViewItem x:Name="ObserverTab" Content="Наблюдатель">
+                    <NavigationViewItem.Icon><FontIcon Glyph="&#xE9D9;" /></NavigationViewItem.Icon>
+                </NavigationViewItem>
+                <NavigationViewItem x:Name="SettingsTab" Content="Настройки">
+                    <NavigationViewItem.Icon><FontIcon Glyph="&#xE713;" /></NavigationViewItem.Icon>
+                </NavigationViewItem>
             </NavigationView.MenuItems>
             <NavigationView.PaneFooter>
                 <StackPanel x:Name="ModeLabel" Margin="14,12" Spacing="8">
@@ -70,7 +96,7 @@
                     </StackPanel>
                     <StackPanel Orientation="Horizontal" Spacing="7">
                         <FontIcon Glyph="&#xE72E;" FontSize="13" />
-                        <TextBlock Text="Снимки только для чтения" Style="{StaticResource Hint}" FontSize="12" />
+                        <TextBlock Text="Файлы только для чтения" Style="{StaticResource Hint}" FontSize="12" />
                     </StackPanel>
                 </StackPanel>
             </NavigationView.PaneFooter>
@@ -79,10 +105,23 @@
                       SizeChanged="ContentSizeChanged">
                     <Grid ColumnDefinitions="*,Auto" RowDefinitions="Auto,Auto" RowSpacing="6" Margin="0,0,0,16">
                         <TextBlock x:Name="Heading" Text="Обзор" Style="{ThemeResource TitleTextBlockStyle}" VerticalAlignment="Center" />
+                        <StackPanel x:Name="ObserverBar" Grid.Column="1" Orientation="Horizontal" Spacing="8" Visibility="Collapsed">
+                            <Button x:Name="CaptureButton" Height="36" Style="{ThemeResource AccentButtonStyle}" Click="CaptureClick">
+                                <StackPanel Orientation="Horizontal" Spacing="8">
+                                    <FontIcon Glyph="&#xE722;" FontSize="16" />
+                                    <TextBlock x:Name="CaptureText" Text="Создать снимок" />
+                                </StackPanel>
+                            </Button>
+                            <Button x:Name="ObserverRefresh" Height="36" Width="36" Padding="0" Click="RefreshObserver" AutomationProperties.Name="Обновить состояние" ToolTipService.ToolTip="Обновить состояние">
+                                <FontIcon Glyph="&#xE72C;" FontSize="16" />
+                            </Button>
+                        </StackPanel>
                         <Button x:Name="BackToEvents" Grid.Column="1" Content="←  К событиям" Visibility="Collapsed"
                                 VerticalAlignment="Center" Click="ReturnToEvents" />
                         <StackPanel x:Name="PickerBar" Grid.Column="1" Orientation="Horizontal" Spacing="8"
                                     Height="36" VerticalAlignment="Center">
+                            <ComboBox x:Name="DriveSelector" Visibility="Collapsed" Width="112" Height="36"
+                                      AutomationProperties.Name="Диск для просмотра истории" SelectionChanged="SelectHistoryDrive" />
                             <Button x:Name="Picker" AutomationProperties.Name="История снимков"
                                     Height="36" Width="282" VerticalAlignment="Center" IsEnabled="False"
                                     HorizontalContentAlignment="Stretch" VerticalContentAlignment="Center">
@@ -105,7 +144,7 @@
                                                         Style="{ThemeResource SubtleButtonStyle}" FontSize="13"
                                                         ToolTipService.ToolTip="Изменить порядок снимков за день" />
                                             </Grid>
-                                            <ListView x:Name="Times" MaxHeight="224" AutomationProperties.Name="Время снимка"
+                                            <ListView x:Name="Times" MaxHeight="224" ItemContainerStyle="{StaticResource TimeItem}" AutomationProperties.Name="Время снимка"
                                                       IsItemClickEnabled="True" ItemClick="SelectSnapshot" />
                                         </StackPanel>
                                     </Flyout>
@@ -123,9 +162,221 @@
                         <TextBlock x:Name="ThemeWarning" Visibility="Collapsed" Margin="0,0,0,10"
                                    Text="Не удалось сохранить тему. Она изменена только для этого окна."
                                    Style="{StaticResource Hint}" AutomationProperties.LiveSetting="Polite" />
-                        <TextBlock x:Name="Status" Margin="0,0,0,10" Style="{StaticResource Hint}" AutomationProperties.LiveSetting="Polite" />
+                        <Border x:Name="HistoryStatus">
+                            <TextBlock x:Name="Status" Margin="0,0,0,10" Style="{StaticResource Hint}" AutomationProperties.LiveSetting="Polite" />
+                        </Border>
+                        <TextBlock x:Name="ObserverMessage" Margin="0,0,0,10" Visibility="Collapsed" Style="{StaticResource Hint}" AutomationProperties.LiveSetting="Polite" />
+                        <InfoBar x:Name="SpaceAlert" Severity="Warning" Title="Быстро уменьшается свободное место" Margin="0,0,0,10" />
                     </StackPanel>
                     <ProgressBar Grid.Row="2" x:Name="Progress" Margin="0,0,0,6" IsIndeterminate="True" />
+                    <Border x:Name="PendingCard" Grid.Row="3" Visibility="Collapsed" Style="{StaticResource Card}">
+                        <StackPanel Spacing="10">
+                            <Grid ColumnDefinitions="Auto,*" ColumnSpacing="12">
+                                <FontIcon Glyph="&#xEDA2;" Foreground="{ThemeResource AccentTextFillColorPrimaryBrush}" />
+                                <TextBlock x:Name="PendingTitle" Grid.Column="1" Style="{StaticResource Heading}" />
+                            </Grid>
+                            <TextBlock x:Name="PendingDetails" Style="{StaticResource Hint}" />
+                            <HyperlinkButton Content="К наблюдателю  ›" Padding="0" Click="OpenObserver" />
+                        </StackPanel>
+                    </Border>
+                    <StackPanel x:Name="ObserverPage" Grid.Row="3" Visibility="Collapsed" Spacing="12">
+                        <Border Style="{StaticResource Card}">
+                            <StackPanel Spacing="16">
+                                <Grid x:Name="WatchRow" ColumnDefinitions="*,Auto" RowDefinitions="Auto,Auto" ColumnSpacing="14">
+                                    <Grid ColumnDefinitions="Auto,*" ColumnSpacing="16">
+                                        <FontIcon Glyph="&#xEDA2;" FontSize="36" Foreground="{ThemeResource AccentTextFillColorPrimaryBrush}" />
+                                        <StackPanel Grid.Column="1" Spacing="4">
+                                            <TextBlock x:Name="WatchTitle" Text="Проверяем состояние…" Style="{StaticResource Metric}" />
+                                            <TextBlock x:Name="WatchHint" Style="{StaticResource Hint}" IsTextSelectionEnabled="True" />
+                                        </StackPanel>
+                                    </Grid>
+                                    <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8">
+                                        <Button x:Name="WatchToggle" Content="Пауза" Click="ToggleWatch" />
+                                        <Button x:Name="StopButton" Content="Остановить" Click="StopWatch" />
+                                    </StackPanel>
+                                </Grid>
+                                <ProgressBar x:Name="CaptureProgress" Visibility="Collapsed" IsIndeterminate="True" />
+                                <Border Height="1" Background="{ThemeResource DividerStrokeColorDefaultBrush}" />
+                                <Grid x:Name="WatchStats" ColumnDefinitions="*,*,*" RowDefinitions="Auto,Auto,Auto" ColumnSpacing="10">
+                                    <StackPanel Spacing="4">
+                                        <TextBlock Text="Последний снимок" Style="{StaticResource Hint}" />
+                                        <TextBlock x:Name="LastCapture" Style="{StaticResource Heading}" />
+                                    </StackPanel>
+                                    <StackPanel Grid.Column="1" Spacing="4">
+                                        <TextBlock Text="Следующий обход" Style="{StaticResource Hint}" />
+                                        <TextBlock x:Name="NextCapture" Style="{StaticResource Heading}" />
+                                    </StackPanel>
+                                    <StackPanel Grid.Column="2" Spacing="3">
+                                        <TextBlock Text="Интервал обходов" Style="{StaticResource Hint}" />
+                                        <HyperlinkButton x:Name="IntervalLink" Padding="0" MinHeight="24" FontSize="17" Click="OpenOptions" />
+                                    </StackPanel>
+                                </Grid>
+                                <TextBlock x:Name="WatchNote" Style="{StaticResource Hint}" />
+                            </StackPanel>
+                        </Border>
+                        <Border x:Name="ScanCard" Style="{StaticResource Card}" Visibility="Collapsed">
+                            <StackPanel Spacing="12">
+                                <TextBlock x:Name="ScanHeading" Style="{StaticResource Heading}" />
+                                <Grid x:Name="ScanColumns" ColumnDefinitions="*,*,*" RowDefinitions="Auto,Auto,Auto" ColumnSpacing="10">
+                                    <StackPanel Spacing="4">
+                                        <TextBlock Text="Длительность" Style="{StaticResource Hint}" />
+                                        <TextBlock x:Name="ScanDuration" Style="{StaticResource Heading}" />
+                                    </StackPanel>
+                                    <StackPanel Grid.Column="1" Spacing="4">
+                                        <TextBlock Text="Время процессора" Style="{StaticResource Hint}" />
+                                        <TextBlock x:Name="ScanCpu" Style="{StaticResource Heading}" />
+                                    </StackPanel>
+                                    <StackPanel Grid.Column="2" Spacing="4">
+                                        <TextBlock Text="Размер кэша обхода" Style="{StaticResource Hint}" />
+                                        <TextBlock x:Name="ScanMemory" Style="{StaticResource Heading}" />
+                                    </StackPanel>
+                                </Grid>
+                                <Border Height="1" Background="{ThemeResource DividerStrokeColorDefaultBrush}" />
+                                <TextBlock x:Name="ScanSavings" TextWrapping="Wrap" FontWeight="SemiBold" />
+                                <TextBlock x:Name="ScanReference" Style="{StaticResource Hint}" />
+                            </StackPanel>
+                        </Border>
+                        <Border x:Name="DriveCard" Style="{StaticResource Card}" Visibility="Collapsed">
+                            <StackPanel Spacing="12">
+                                <TextBlock Text="Диски под наблюдением" Style="{StaticResource Heading}" />
+                                <StackPanel x:Name="DriveRows" Spacing="14" />
+                                <TextBlock Text="Место проверяется на каждом диске. Обходы идут по очереди." Style="{StaticResource Hint}" />
+                            </StackPanel>
+                        </Border>
+                        <Border Style="{StaticResource Card}">
+                            <Grid x:Name="StartupRow" ColumnDefinitions="*,Auto" RowDefinitions="Auto,Auto" ColumnSpacing="14">
+                                <Grid ColumnDefinitions="Auto,*" ColumnSpacing="14" VerticalAlignment="Center">
+                                    <FontIcon Glyph="&#xE7E8;" FontSize="18" />
+                                    <StackPanel Grid.Column="1" Spacing="3">
+                                        <TextBlock Text="Запускать при входе в Windows" FontWeight="SemiBold" TextWrapping="Wrap" />
+                                        <TextBlock x:Name="StartupHint" Text="" Style="{StaticResource Hint}" />
+                                    </StackPanel>
+                                </Grid>
+                                <ToggleSwitch x:Name="StartupSwitch" Grid.Column="1" AutomationProperties.Name="Запускать при входе в Windows" OnContent="Вкл." OffContent="Выкл." Toggled="OptionToggled" />
+                            </Grid>
+                        </Border>
+                        <Border Style="{StaticResource Card}">
+                            <StackPanel Spacing="10">
+                                <TextBlock Text="Последние действия" Style="{StaticResource Heading}" />
+                                <StackPanel x:Name="ActivityRows" Spacing="9" />
+                                <HyperlinkButton x:Name="MoreActivity" Padding="0" Content="Показать ещё  ⌄" Click="ToggleActivity" />
+                            </StackPanel>
+                        </Border>
+                        <TextBlock x:Name="WatchFooter" Style="{StaticResource Hint}" Margin="4,0" />
+                    </StackPanel>
+                    <StackPanel x:Name="SettingsPage" Grid.Row="3" Visibility="Collapsed" Spacing="12">
+                        <TextBlock Text="Наблюдение" Style="{StaticResource Heading}" />
+                        <Border Style="{StaticResource Card}">
+                            <StackPanel Spacing="14">
+                            <Grid x:Name="AreaRow" ColumnDefinitions="*,Auto" RowDefinitions="Auto,Auto" ColumnSpacing="14">
+                                <Grid ColumnDefinitions="Auto,*" ColumnSpacing="14" VerticalAlignment="Center">
+                                    <FontIcon Glyph="&#xEDA2;" FontSize="18" />
+                                    <StackPanel Grid.Column="1" Spacing="3">
+                                        <TextBlock Text="Область наблюдения" FontWeight="SemiBold" TextWrapping="Wrap" />
+                                        <TextBlock x:Name="AreaHint" Text="" Style="{StaticResource Hint}" />
+                                    </StackPanel>
+                                </Grid>
+                                <ComboBox x:Name="AreaChoice" Grid.Column="1" Width="214" AutomationProperties.Name="Область наблюдения" SelectionChanged="OptionChanged" />
+                            </Grid>
+                                <Border Height="1" Background="{ThemeResource DividerStrokeColorDefaultBrush}" />
+                                <StackPanel Spacing="8">
+                                    <TextBlock Text="Дополнительные диски" FontWeight="SemiBold" />
+                                    <TextBlock x:Name="AdditionalHint" Style="{StaticResource Hint}" Text="Выберите диски для одновременного наблюдения." />
+                                    <StackPanel x:Name="AdditionalDrives" Spacing="6" />
+                                </StackPanel>
+                                <Border Height="1" Background="{ThemeResource DividerStrokeColorDefaultBrush}" />
+                            <Grid x:Name="RateRow" ColumnDefinitions="*,Auto" RowDefinitions="Auto,Auto" ColumnSpacing="14">
+                                <Grid ColumnDefinitions="Auto,*" ColumnSpacing="14" VerticalAlignment="Center">
+                                    <FontIcon Glyph="&#xE823;" FontSize="18" />
+                                    <StackPanel Grid.Column="1" Spacing="3">
+                                        <TextBlock Text="Интервал обходов" FontWeight="SemiBold" TextWrapping="Wrap" />
+                                        <TextBlock x:Name="RateHint" Text="Проверка свободного места каждую минуту" Style="{StaticResource Hint}" />
+                                    </StackPanel>
+                                </Grid>
+                                <ComboBox x:Name="RateChoice" Grid.Column="1" Width="214" AutomationProperties.Name="Интервал обходов" SelectionChanged="OptionChanged">
+                                    <ComboBoxItem Content="30 минут" />
+                                    <ComboBoxItem Content="1 час" />
+                                    <ComboBoxItem Content="2 часа" />
+                                    <ComboBoxItem Content="4 часа" />
+                                </ComboBox>
+                            </Grid>
+                            <Border Height="1" Background="{ThemeResource DividerStrokeColorDefaultBrush}" />
+                            <Grid x:Name="SpeedRow" ColumnDefinitions="*,Auto" RowDefinitions="Auto,Auto" ColumnSpacing="14">
+                                <Grid ColumnDefinitions="Auto,*" ColumnSpacing="14" VerticalAlignment="Center">
+                                    <FontIcon Glyph="&#xEC4A;" FontSize="18" />
+                                    <StackPanel Grid.Column="1" Spacing="3">
+                                        <TextBlock Text="Скорость сканирования" FontWeight="SemiBold" TextWrapping="Wrap" />
+                                        <TextBlock x:Name="SpeedHint" Style="{StaticResource Hint}" TextWrapping="Wrap" />
+                                    </StackPanel>
+                                </Grid>
+                                <ComboBox x:Name="SpeedChoice" Grid.Column="1" Width="214" AutomationProperties.Name="Скорость сканирования" SelectionChanged="OptionChanged">
+                                    <ComboBoxItem Content="Максимум от сети" />
+                                    <ComboBoxItem Content="Адаптивная" />
+                                    <ComboBoxItem Content="Щадящая" />
+                                </ComboBox>
+                            </Grid>
+                            </StackPanel>
+                        </Border>
+                        <TextBlock Text="История" Style="{StaticResource Heading}" Margin="0,6,0,0" />
+                        <Border Style="{StaticResource Card}">
+                            <StackPanel Spacing="10">
+                            <Grid x:Name="PlanRow" ColumnDefinitions="*,Auto" RowDefinitions="Auto,Auto" ColumnSpacing="14">
+                                <Grid ColumnDefinitions="Auto,*" ColumnSpacing="14" VerticalAlignment="Center">
+                                    <FontIcon Glyph="&#xE8B7;" FontSize="18" />
+                                    <StackPanel Grid.Column="1" Spacing="3">
+                                        <TextBlock Text="Хранение снимков" FontWeight="SemiBold" TextWrapping="Wrap" />
+                                        <TextBlock x:Name="PlanHint" Text="Одна база для всех областей" Style="{StaticResource Hint}" />
+                                    </StackPanel>
+                                </Grid>
+                                <ComboBox x:Name="PlanChoice" Grid.Column="1" Width="214" AutomationProperties.Name="Хранение снимков" SelectionChanged="OptionChanged">
+                                    <ComboBoxItem Content="Экономный" />
+                                    <ComboBoxItem Content="Сбалансированный" />
+                                    <ComboBoxItem Content="Подробный" />
+                                </ComboBox>
+                            </Grid>
+                                <TextBlock x:Name="StorageUsage" TextWrapping="Wrap" />
+                                <ProgressBar x:Name="StorageMeter" Maximum="1" />
+                                <Expander x:Name="RetentionRules" Style="{StaticResource Fold}">
+                                    <StackPanel Spacing="8">
+                                        <TextBlock Text="Первые 6 часов сохраняются все снимки. До 48 часов остаётся по одному снимку в час, затем по одному в день." TextWrapping="Wrap" />
+                                        <TextBlock Text="При нехватке места история прореживается раньше. Анализируемые файлы не меняются." Style="{StaticResource Hint}" />
+                                        <TextBlock x:Name="DatabaseSize" Style="{StaticResource Hint}" />
+                                    </StackPanel>
+                                </Expander>
+                            </StackPanel>
+                        </Border>
+                        <TextBlock Text="Уведомления и оформление" Style="{StaticResource Heading}" Margin="0,6,0,0" />
+                        <Border Style="{StaticResource Card}">
+                            <StackPanel Spacing="14">
+                            <Grid x:Name="AlertsRow" ColumnDefinitions="*,Auto" RowDefinitions="Auto,Auto" ColumnSpacing="14">
+                                <Grid ColumnDefinitions="Auto,*" ColumnSpacing="14" VerticalAlignment="Center">
+                                    <FontIcon Glyph="&#xEA8F;" FontSize="18" />
+                                    <StackPanel Grid.Column="1" Spacing="3">
+                                        <TextBlock Text="Резкое снижение свободного места" FontWeight="SemiBold" TextWrapping="Wrap" />
+                                        <TextBlock x:Name="AlertsHint" Text="Предупреждать в открытом окне при потере от 512 МиБ за 5 минут" Style="{StaticResource Hint}" />
+                                    </StackPanel>
+                                </Grid>
+                                <ToggleSwitch x:Name="AlertsSwitch" Grid.Column="1" AutomationProperties.Name="Предупреждение о снижении места" OnContent="Вкл." OffContent="Выкл." Toggled="OptionToggled" />
+                            </Grid>
+                                <Border Height="1" Background="{ThemeResource DividerStrokeColorDefaultBrush}" />
+                            <Grid x:Name="ThemeRow" ColumnDefinitions="*,Auto" RowDefinitions="Auto,Auto" ColumnSpacing="14">
+                                <Grid ColumnDefinitions="Auto,*" ColumnSpacing="14" VerticalAlignment="Center">
+                                    <FontIcon Glyph="&#xE790;" FontSize="18" />
+                                    <StackPanel Grid.Column="1" Spacing="3">
+                                        <TextBlock Text="Тема приложения" FontWeight="SemiBold" TextWrapping="Wrap" />
+                                        <TextBlock x:Name="ThemeHint" Text="Для этой учётной записи Windows" Style="{StaticResource Hint}" />
+                                    </StackPanel>
+                                </Grid>
+                                <ComboBox x:Name="ThemeChoice" Grid.Column="1" Width="214" AutomationProperties.Name="Тема приложения" SelectionChanged="OptionChanged">
+                                    <ComboBoxItem Content="Системная" />
+                                    <ComboBoxItem Content="Светлая" />
+                                    <ComboBoxItem Content="Тёмная" />
+                                </ComboBox>
+                            </Grid>
+                            </StackPanel>
+                        </Border>
+                        <HyperlinkButton Content="К наблюдателю  ›" Padding="4,0" Click="OpenObserver" />
+                    </StackPanel>
                     <StackPanel Grid.Row="3" x:Name="Home" Spacing="14" Visibility="Collapsed">
                         <Border Style="{StaticResource Card}">
                             <Grid ColumnDefinitions="Auto,*" ColumnSpacing="16">

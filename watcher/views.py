@@ -319,6 +319,8 @@ def observation_status(*, windows, running, state, selected, registration, at,
     elif active:
         if state[2]:
             headline = "Наблюдение останавливается."
+        elif len(state) > 4 and state[4]:
+            headline = "Наблюдение на паузе."
         else:
             headline = f"Наблюдение · {state[0]}"
             note = state[3]

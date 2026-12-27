@@ -139,7 +139,7 @@ public sealed partial class MainWindow
             if (pair is null)
             {
                 EventProgress.Visibility = Visibility.Visible;
-                Dashboard? loaded = await PythonBridge.ReadAsync(loss.AfterKey, loss.BeforeKey, request.Token);
+                Dashboard? loaded = await PythonBridge.ReadAsync(loss.AfterKey, loss.BeforeKey, request.Token, _historyDrive);
                 request.Token.ThrowIfCancellationRequested();
                 pair = loaded is null ? null : ExtractPair(loaded, loss);
                 Debug.WriteLine($"Event comparison read in {timer.ElapsedMilliseconds} ms");

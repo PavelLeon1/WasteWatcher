@@ -9,9 +9,9 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from . import accounting
+from . import accounting, usn
 from .platform_io import (ChangedFile, ExcludedDirectory, check_directory_chain, checked_directory,
-                          file_measure, indirect_reason, space, volume_space)
+                          file_measure, indirect_reason, load_sample, space, volume_space)
 
 LOG = logging.getLogger("wastewatcher")
 MIB = 1024 ** 2
@@ -43,24 +43,74 @@ class Cancelled(Exception):
     pass
 
 
+def _cpu_budget(previous, current, cores):
+    """Доля одного логического ядра. При неполных данных сохраняем исходный темп."""
+    if previous is None or current is None:
+        return 0.25
+    idle, total = current[0] - previous[0], current[1] - previous[1]
+    if total <= 0 or not 0 <= idle <= total or idle <= total * 0.30:
+        return 0.25
+    limit = 0.75 if current[2] else 0.55
+    if idle < total * 0.55:
+        limit = 0.40
+    return max(0.25, min(limit, cores * 0.10))
+
+
 class BackgroundPace:
-    """Aim for 25% of one core during traversal. Time spent waiting for I/O counts as idle."""
-    def __init__(self, stop):
+    """Ожидание ввода-вывода уже входит в паузу. Нагрузка проверяется раз в секунду."""
+    def __init__(self, stop, speed="adaptive"):
         self.stop = stop
+        self.speed = speed
         self.wall = time.monotonic()
         self.cpu = time.thread_time()
         self.steps = 0
         self.waited = 0.0
+        self.budget = 0.25
+        self.cores = getattr(os, "process_cpu_count", os.cpu_count)() or 1
+        self.sample = load_sample(maximum_on_ac=speed == "auto")
+        self.power = self._power(self.sample)
+        if speed == "auto" and self.sample and self.sample[2]:
+            self.budget = 1.0
+        self.next_sample = self.wall + 1
+        self.slow = self.medium = self.fast = 0
+
+    @staticmethod
+    def _power(sample):
+        if sample is None:
+            return "limited"
+        return "mains" if sample[2] else "battery"
 
     def checkpoint(self):
         self.steps += 1
         if self.steps % 32:
             return
-        elapsed = time.monotonic() - self.wall
+        now = time.monotonic()
+        elapsed = now - self.wall
         if elapsed < 0.025:
             return
-        delay = 4 * (time.thread_time() - self.cpu) - elapsed
-        if delay > 0:
+        if now >= self.next_sample:
+            sample = load_sample(maximum_on_ac=self.speed == "auto")
+            if self._power(sample) != self.power:
+                self.power = "mixed"
+            if self.speed == "auto" and sample and sample[2]:
+                self.budget = 1.0
+            elif self.speed == "quiet":
+                self.budget = 0.25
+            elif self.speed == "auto" and self.sample and self.sample[2]:
+                # После отключения сети нужен первый настоящий отсчёт CPU.
+                self.budget = 0.25
+            else:
+                self.budget = _cpu_budget(self.sample, sample, self.cores)
+            self.sample = sample
+            self.next_sample = now + 1
+            if self.budget <= 0.25:
+                self.slow += 1
+            elif self.budget <= 0.55:
+                self.medium += 1
+            else:
+                self.fast += 1
+        delay = (time.thread_time() - self.cpu) / self.budget - elapsed
+        if self.budget < 1 and delay > 0:
             start = time.perf_counter()
             if self.stop.wait(min(0.2, delay)):
                 raise Cancelled()
@@ -100,19 +150,29 @@ class Snapshot:
         return vars(self)
 
 
-def reason_for(path, length, modified, now, parts=None):
-    if parts is None:
-        parts = {part.casefold() for part in path.parts[:-1]}
-    if {"windows", "system32", "winsxs", "windowsapps", "program files", "program files (x86)"} & parts:
+def _folder_rules(directory):
+    """Общая причина для всей папки либо проверка отдельных файлов по размеру и возрасту."""
+    parts = {part.casefold() for part in directory.parts}
+    if not parts.isdisjoint({"windows", "system32", "winsxs", "windowsapps", "program files", "program files (x86)"}):
+        return "", False
+    if not parts.isdisjoint({"cache", ".cache", "caches", "code cache", "gpucache"}):
+        return "Файл в каталоге кэша", False
+    if not parts.isdisjoint({"temp", "tmp"}):
+        return "Файл во временной папке", False
+    return None, not parts.isdisjoint({"downloads", "загрузки"})
+
+
+def _file_reason(name, length, modified, now, rules):
+    reason, downloads = rules
+    if reason is not None:
+        return reason
+    old_download = downloads and now - modified >= 30 * 86400
+    if not old_download and length < 256 * MIB:
         return ""
-    if parts & {"cache", ".cache", "caches", "code cache", "gpucache"}:
-        return "Файл в каталоге кэша"
-    if parts & {"temp", "tmp"}:
-        return "Файл во временной папке"
-    if path.suffix.lower() in {".msi", ".exe", ".msix"} and parts & {"downloads", "загрузки"}:
-        if now - modified >= 30 * 86400:
-            return "Установщик в загрузках старше 30 дней"
-    if length >= 256 * MIB and path.suffix.lower() not in {".exe", ".dll", ".sys"}:
+    suffix = Path(name).suffix.lower()
+    if old_download and suffix in {".msi", ".exe", ".msix"}:
+        return "Установщик в загрузках старше 30 дней"
+    if length >= 256 * MIB and suffix not in {".exe", ".dll", ".sys"}:
         return "Крупный файл · от 256 МиБ"
     return ""
 
@@ -124,12 +184,15 @@ def keep(heap, item, limit=200):
         heapq.heapreplace(heap, item)
 
 
-def scan(root, private_dir, cancelled=lambda: False, progress=lambda files, folders: None, pace=None):
+def scan(root, private_dir, cancelled=lambda: False, progress=lambda files, folders: None, pace=None,
+         *, journal=None, counters=None):
     root, root_info = checked_directory(root)
     private_dir = Path(private_dir).absolute()
     if root.is_relative_to(private_dir):
         raise ValueError("Каталог данных WasteWatcher исключён из анализа.")
     volume = root_info.st_dev
+    if journal and (volume, root_info.st_ino) != journal.identity:
+        raise usn.InvalidJournal("volume_changed")
     snap = Snapshot(str(root), str(volume), time.time())
     low = high = space(root)
     # Share immutable parent paths among siblings. Never cache lstat results.
@@ -151,6 +214,8 @@ def scan(root, private_dir, cancelled=lambda: False, progress=lambda files, fold
     space_deadline = deadline + 60
 
     def issue(key, scope, reason):
+        nonlocal buffer
+        buffer = None
         kinds = snap.holes.setdefault(key, {})
         label = scope + ":" + reason
         kinds[label] = kinds.get(label, 0) + 1
@@ -185,6 +250,32 @@ def scan(root, private_dir, cancelled=lambda: False, progress=lambda files, fold
                      count, len(snap.folders), len(pending), len(snap.holes))
             log_deadline = now + 30
 
+    def record(name, child, file_id, logical, allocated, links, modified):
+        nonlocal count, rules
+        bucket = totals
+        if links > 1:
+            previous = seen_links.get(file_id)
+            if previous is not None:
+                if previous[-1] != folder_index:
+                    previous.append(folder_index)
+                return
+            seen_links[file_id] = [file_id, allocated, folder_index]
+            bucket = snap.folders.setdefault(SHARED, [0, 0, 0])
+        else:
+            singles.extend(SINGLE.pack(file_id, allocated))
+        bucket[0] += logical
+        bucket[1] += allocated
+        bucket[2] += 1
+        count += 1
+        keep(biggest, (allocated, child, logical))
+        if allocated >= MIB:
+            keep(recent, (modified, child, allocated))
+        if rules is None:
+            rules = _folder_rules(directory)
+        reason = _file_reason(name, logical, modified, snap.started, rules)
+        if reason:
+            keep(candidates, (allocated, child, logical, reason))
+
     while pending:
         if pace:
             pace.checkpoint()
@@ -194,7 +285,8 @@ def scan(root, private_dir, cancelled=lambda: False, progress=lambda files, fold
         directory, key, parents = pending.pop()
         chain = (*parents, directory)
         check_private = directory == private_parent
-        parts = None
+        buffer = None
+        rules = None
         denied = {}
         folder_index = len(snap.folders)
         if whole_drive and key.casefold().startswith(APP_ROOT + "/"):
@@ -218,6 +310,23 @@ def scan(root, private_dir, cancelled=lambda: False, progress=lambda files, fold
             if directory_info.st_dev != volume:
                 issue(key, "tree", "другой том")
                 continue
+            if journal and key != "." and not check_private and directory_info.st_ino:
+                cached = journal.lookup(directory_info)
+                if cached is not None:
+                    for name, file_id, values in usn.entries(cached):
+                        if pace:
+                            pace.checkpoint()
+                        if cancelled():
+                            raise Cancelled()
+                        child = key + "/" + name
+                        if file_id:
+                            record(name, child, file_id, *values)
+                            journal.reused_files += 1
+                        else:
+                            pending.append((directory / name, child, chain))
+                    continue
+                if journal.used < journal.limit:
+                    buffer = bytearray()
             stage = time.perf_counter()
             try:
                 listing = os.scandir(directory)
@@ -243,9 +352,11 @@ def scan(root, private_dir, cancelled=lambda: False, progress=lambda files, fold
                     if cancelled():
                         raise Cancelled()
                     report()
-                    path = Path(entry.path)
                     child = entry.name if key == "." else key + "/" + entry.name
-                    if check_private and path == private_dir:
+                    if buffer is not None and (len(buffer) >= 4 * MIB or entry.name in ("", ".", "..")
+                                               or any(c in entry.name for c in "/\\:")):
+                        buffer = None
+                    if check_private and Path(entry.path) == private_dir:
                         issue(child, "tree", "данные WasteWatcher")
                         continue
                     try:
@@ -262,14 +373,18 @@ def scan(root, private_dir, cancelled=lambda: False, progress=lambda files, fold
                             issue(key, "files", exclusion)
                         continue
                     if stat.S_ISDIR(info.st_mode):
-                        pending.append((path, child, chain))
+                        if buffer is not None:
+                            usn.append_entry(buffer, entry.name)
+                        pending.append((Path(entry.path), child, chain))
                         continue
                     if not stat.S_ISREG(info.st_mode):
+                        buffer = None
                         continue
                     measured += 1
                     stage = time.perf_counter()
                     try:
-                        logical, allocated, identity = file_measure(path, info)
+                        # DirEntry реализует PathLike. Для обычных файлов не разбираем полный путь.
+                        logical, allocated, identity = file_measure(entry, info)
                     except OSError as exc:
                         if whole_drive and isinstance(exc, PermissionError):
                             denied[entry.name] = info.st_size
@@ -277,30 +392,14 @@ def scan(root, private_dir, cancelled=lambda: False, progress=lambda files, fold
                         continue
                     finally:
                         measure_s += time.perf_counter() - stage
-                    bucket = totals
                     file_id, links = identity or (0, 1)
-                    if links > 1:
-                        previous = seen_links.get(file_id)
-                        if previous is not None:
-                            if previous[-1] != folder_index:
-                                previous.append(folder_index)
-                            continue
-                        seen_links[file_id] = [file_id, allocated, folder_index]
-                        bucket = snap.folders.setdefault(SHARED, [0, 0, 0])
-                    else:
-                        singles.extend(SINGLE.pack(file_id, allocated))
-                    bucket[0] += logical
-                    bucket[1] += allocated
-                    bucket[2] += 1
-                    count += 1
-                    keep(biggest, (allocated, child, logical))
-                    if allocated >= MIB:
-                        keep(recent, (info.st_mtime, child, allocated))
-                    if parts is None:
-                        parts = {part.casefold() for part in directory.parts}
-                    reason = reason_for(path, logical, info.st_mtime, snap.started, parts)
-                    if reason:
-                        keep(candidates, (allocated, child, logical, reason))
+                    if not file_id:
+                        buffer = None
+                    if buffer is not None:
+                        usn.append_entry(buffer, entry.name, file_id, logical, allocated, links, info.st_mtime)
+                    record(entry.name, child, file_id, logical, allocated, links, info.st_mtime)
+            if buffer is not None:
+                journal.store(directory_info, buffer)
         except OSError as exc:
             if directory == root:
                 raise
@@ -343,10 +442,14 @@ def scan(root, private_dir, cancelled=lambda: False, progress=lambda files, fold
     snap.candidates = sorted(candidates, reverse=True)
     snap.recent = [(path, allocated) for _, path, allocated in sorted(recent, reverse=True)]
     progress(count, len(snap.folders))
+    if counters is not None:
+        counters["measured"] = measured
     LOG.info("scan stages elapsed_s=%.3f validation_s=%.3f checked_parts=%d listing_s=%.3f "
              "file_measure_s=%.3f attempts=%d throttle_s=%.3f",
              time.perf_counter() - started, validation_s, checked_parts, listing_s,
              measure_s, measured, getattr(pace, "waited", 0.0))
+    if isinstance(pace, BackgroundPace):
+        LOG.info("scan pace samples slow=%d medium=%d fast=%d", pace.slow, pace.medium, pace.fast)
     LOG.info("scan complete files=%d folders=%d incomplete=%d shared_files=%d duration=%.2fs",
              count, len(snap.folders), len(snap.holes), len(seen_links), snap.finished - snap.started)
     return snap
