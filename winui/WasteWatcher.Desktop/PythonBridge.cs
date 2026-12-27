@@ -54,8 +54,16 @@ internal static class PythonBridge
         return result.Observer ?? throw new InvalidDataException();
     }
 
+    public static Task<BridgeResponse> SetPinAsync(SnapshotChoice snapshot, string volume, string? drive,
+        CancellationToken cancellation)
+    {
+        return RequestAsync(snapshot.Key, null, null, cancellation, drive: drive,
+            pin: !snapshot.Pinned, volume: volume);
+    }
+
     private static async Task<BridgeResponse> RequestAsync(string? snapshot, string? compare,
-        string? payload, CancellationToken cancellation, string? action = null, string? drive = null)
+        string? payload, CancellationToken cancellation, string? action = null, string? drive = null,
+        bool? pin = null, string? volume = null)
     {
         string root = ProjectRoot();
         string python = Path.Combine(root, ".venv", "Scripts", "python.exe");
@@ -79,6 +87,14 @@ internal static class PythonBridge
         if (payload is not null)
         {
             start.ArgumentList.Add(action is null ? "--save-diagnostic" : "--observer");
+        }
+
+        if (pin.HasValue)
+        {
+            start.ArgumentList.Add("--pin");
+            start.ArgumentList.Add(pin.Value ? "on" : "off");
+            start.ArgumentList.Add("--volume");
+            start.ArgumentList.Add(volume ?? throw new InvalidDataException());
         }
 
         if (drive is not null)

@@ -134,7 +134,7 @@
                                 <Button.Flyout>
                                     <Flyout x:Name="HistoryFlyout" Placement="BottomEdgeAlignedRight"
                                             Opening="OpenHistory" Closed="CloseHistory">
-                                        <StackPanel Width="266" Spacing="8">
+                                        <StackPanel Width="298" Spacing="8">
                                             <TextBlock x:Name="HistoryTitle" FontSize="17" FontWeight="SemiBold" />
                                             <ComboBox x:Name="HistoryDay" AutomationProperties.Name="День снимка"
                                                       HorizontalAlignment="Stretch" SelectionChanged="ChangeDay" />
@@ -149,6 +149,10 @@
                                         </StackPanel>
                                     </Flyout>
                                 </Button.Flyout>
+                            </Button>
+                            <Button x:Name="PinButton" Click="TogglePin" Width="36" Height="36" Padding="0"
+                                    AutomationProperties.Name="Закрепить снимок" IsEnabled="False">
+                                <FontIcon x:Name="PinIcon" Glyph="&#xE718;" FontSize="16" />
                             </Button>
                             <Button x:Name="Refresh" AutomationProperties.Name="Последний снимок"
                                     Height="36" Width="36" Padding="0" VerticalAlignment="Center"
@@ -336,6 +340,7 @@
                             </Grid>
                                 <TextBlock x:Name="StorageUsage" TextWrapping="Wrap" />
                                 <ProgressBar x:Name="StorageMeter" Maximum="1" />
+                                <TextBlock x:Name="PinUsage" Style="{StaticResource Hint}" />
                                 <Expander x:Name="RetentionRules" Style="{StaticResource Fold}">
                                     <StackPanel Spacing="8">
                                         <TextBlock Text="Первые 6 часов сохраняются все снимки. До 48 часов остаётся по одному снимку в час, затем по одному в день." TextWrapping="Wrap" />
@@ -424,8 +429,26 @@
                                     <TextBlock x:Name="Leader" Style="{StaticResource Hint}" />
                                     </StackPanel>
                                 </Grid>
-                                <Button Grid.Column="1" x:Name="Investigate" Content="Что изменилось?"
-                                        Style="{StaticResource AccentButtonStyle}" Click="OpenEvents" />
+                                <StackPanel Grid.Column="1" x:Name="ComparisonActions" Spacing="6" VerticalAlignment="Center">
+                                    <Button x:Name="QuickCompare" HorizontalAlignment="Stretch" Content="Сравнить"
+                                            Style="{StaticResource AccentButtonStyle}" IsEnabled="False">
+                                        <Button.Flyout>
+                                            <Flyout x:Name="PeriodFlyout" Opening="OpenPeriods" Placement="BottomEdgeAlignedRight">
+                                                <StackPanel Width="300" Spacing="6">
+                                                    <TextBlock Text="Сравнить со снимком" Style="{StaticResource Heading}" />
+                                                    <TextBlock x:Name="PeriodEnd" Style="{StaticResource Hint}" />
+                                                    <StackPanel x:Name="PeriodOptions" Spacing="2" />
+                                                    <Border Height="1" Background="{ThemeResource DividerStrokeColorDefaultBrush}" />
+                                                    <Button x:Name="CustomPeriod" Click="SelectCustomPeriod" Content="Произвольный период…"
+                                                            HorizontalAlignment="Stretch" />
+                                                    <Button x:Name="DefaultPeriod" Click="ResetComparison" Content="Вернуть предыдущий снимок"
+                                                            HorizontalAlignment="Stretch" />
+                                                </StackPanel>
+                                            </Flyout>
+                                        </Button.Flyout>
+                                    </Button>
+                                    <Button x:Name="Investigate" Content="Что изменилось?" HorizontalAlignment="Stretch" Click="OpenEvents" />
+                                </StackPanel>
                             </Grid>
                         </Border>
                         <Grid ColumnDefinitions="Auto,*,Auto" ColumnSpacing="8">

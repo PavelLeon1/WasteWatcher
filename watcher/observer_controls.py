@@ -162,6 +162,7 @@ def overview(directory, isolated=False):
             raise ValueError("Invalid scope")
         root = Path(target)
         used, count = db.execute("SELECT COALESCE(SUM(length(body)),0),COUNT(*) FROM snaps").fetchone()
+        pins = history.pinned_sizes(db)
         notify = alerts and fresh and not (session and session[0])
         main = drive_status(db, directory, target, None, state[3] if fresh else "", now, notify)
         drives = [main]
@@ -179,6 +180,7 @@ def overview(directory, isolated=False):
                 started=session[2] if session else None, login=bool(session and session[1]),
                 startup=startup, interval=interval, profile=profile, alerts=alerts, speed=speed,
                 used=used, count=count, budget=budget, days=age // 86400,
+                pinnedCount=len(pins), pinnedBytes=sum(pins.values()), pinBudget=history.PIN_BUDGET,
                 database=(directory / "history.sqlite3").stat().st_size)
 
 

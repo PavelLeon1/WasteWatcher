@@ -10,6 +10,7 @@ public sealed partial class MainWindow
     private SnapshotChoice[] _times = [];
     private bool _oldestFirst;
     private bool _choosingStart;
+    private bool _hasPins;
 
     private static string DayLabel(SnapshotChoice snapshot, bool compact)
     {
@@ -42,12 +43,20 @@ public sealed partial class MainWindow
 
         // Индекс уже отсортирован по времени и номеру. Даты считаем по местному времени снимка.
         int first = _choosingStart ? data.Position + 1 : 0;
-        _days = data.Choices.Skip(first).GroupBy(snapshot => snapshot.Day)
+        var choices = data.Choices.Skip(first).ToArray();
+        _days = choices.GroupBy(snapshot => snapshot.Day)
             .Select(group => group.ToArray()).ToArray();
+        var pins = choices.Where(snapshot => snapshot.Pinned).ToArray();
+        _hasPins = pins.Length > 0;
+        if (_hasPins)
+        {
+            _days = [pins, .. _days];
+        }
         HistoryTitle.Text = _choosingStart ? "Начало периода" : "История снимков";
         string current = SelectedKey(data);
-        HistoryDay.ItemsSource = _days.Select(day => DayLabel(day[0], false)).ToArray();
-        HistoryDay.SelectedIndex = Array.FindIndex(_days, day => day.Any(item => item.Key == current));
+        HistoryDay.ItemsSource = _days.Select((day, i) => _hasPins && i == 0
+            ? $"Закреплённые  ·  {pins.Length}" : DayLabel(day[0], false)).ToArray();
+        HistoryDay.SelectedIndex = Array.FindIndex(_days, _hasPins ? 1 : 0, day => day.Any(item => item.Key == current));
         ShowTimes();
     }
 
@@ -83,9 +92,11 @@ public sealed partial class MainWindow
         }
 
         _times = _oldestFirst ? _days[day].Reverse().ToArray() : _days[day];
-        DayCount.Text = $"Снимков за день  ·  {_times.Length}";
+        bool pinned = _hasPins && day == 0;
+        DayCount.Text = pinned ? $"Закреплено  ·  {_times.Length}" : $"Снимков за день  ·  {_times.Length}";
         SortTimes.Content = _oldestFirst ? "Сначала ранние ↑" : "Сначала новые ↓";
-        Times.ItemsSource = _times.Select(snapshot => snapshot.Label).ToArray();
+        Times.ItemsSource = _times.Select(snapshot => pinned
+            ? $"{Stamp(snapshot.At, "dd.MM.yyyy  HH:mm:ss")}  ·  № {snapshot.Number}" : snapshot.Label).ToArray();
         string key = SelectedKey(data);
         Times.SelectedIndex = Array.FindIndex(_times, item => item.Key == key);
         Times.ScrollIntoView(Times.SelectedItem ?? Times.Items[0]);
@@ -98,7 +109,12 @@ public sealed partial class MainWindow
             return;
         }
 
-        string key = _times.Single(item => item.Label == label).Key;
+        int index = Times.Items.IndexOf(label);
+        if (index < 0 || index >= _times.Length)
+        {
+            return;
+        }
+        string key = _times[index].Key;
         string end = _choosingStart ? data.Choices[data.Position].Key : key;
         string? start = _choosingStart ? key : null;
         HistoryFlyout.Hide();
@@ -110,6 +126,7 @@ public sealed partial class MainWindow
 
     private async void ResetComparison(object sender, RoutedEventArgs args)
     {
+        PeriodFlyout.Hide();
         if (_data is Dashboard data)
         {
             await LoadAsync(data.Choices[data.Position].Key);

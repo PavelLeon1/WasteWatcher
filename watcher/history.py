@@ -24,6 +24,8 @@ SIGNATURE = "WasteWatcher local data v1\n"
 APP_ID = 0x57535431
 LOG = logging.getLogger("wastewatcher")
 SNAPSHOT_BUDGET = 384 * MIB
+# Общий для всех областей. Оставляем минимум половину даже экономного профиля.
+PIN_BUDGET = 96 * MIB
 INTERVALS = (1800, 3600, 7200, 14400)
 SPEEDS = ("auto", "adaptive", "quiet")
 DATABASE_LIMIT = 512 * MIB
@@ -42,6 +44,14 @@ def retention_limits(profile):
     # Сбалансированный режим совпадает с форматом прежних версий.
     return {"compact": (192 * MIB, 14 * 86400), "balanced": (SNAPSHOT_BUDGET, LIFETIME),
             "detailed": (448 * MIB, 60 * 86400)}[profile]
+
+
+def pinned_sizes(db):
+    """Старые базы читаем без миграции. SQLite получает длину BLOB из заголовка."""
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='snapshot_pins'").fetchone():
+        return {}
+    return dict(db.execute("""SELECT p.id,length(s.body) FROM snapshot_pins p
+                              JOIN snaps s ON s.id=p.id"""))
 
 
 def preferences(db):
@@ -200,6 +210,12 @@ class History:
                     id INTEGER PRIMARY KEY, target TEXT, volume TEXT, at REAL, body BLOB);
                 CREATE INDEX IF NOT EXISTS snap_time ON snaps(target, volume, at);
                 CREATE INDEX IF NOT EXISTS snap_expiry ON snaps(at);
+                CREATE TABLE IF NOT EXISTS snapshot_pins(
+                    id INTEGER PRIMARY KEY REFERENCES snaps(id) ON DELETE RESTRICT);
+                -- Защита при работе уже запущенного наблюдателя предыдущей версии.
+                CREATE TRIGGER IF NOT EXISTS preserve_pinned_snapshot BEFORE DELETE ON snaps
+                    WHEN EXISTS(SELECT 1 FROM snapshot_pins WHERE id=OLD.id)
+                    BEGIN SELECT RAISE(IGNORE); END;
                 CREATE TABLE IF NOT EXISTS scan_stats(
                     id INTEGER PRIMARY KEY REFERENCES snaps(id) ON DELETE CASCADE,
                     elapsed_ms INTEGER, cpu_ms INTEGER, measured INTEGER, reused INTEGER,
@@ -275,15 +291,17 @@ class History:
     def _expire(db, now, lifetime):
         # Both DELETEs are indexed and acquire the write lock before planning.
         cutoff = (now - lifetime,)
-        db.execute("DELETE FROM snaps WHERE at < ?", cutoff)
+        db.execute("DELETE FROM snaps WHERE at < ? AND id NOT IN (SELECT id FROM snapshot_pins)", cutoff)
         db.execute("DELETE FROM samples WHERE at < ?", cutoff)
 
     @staticmethod
     def _thin(db, now, incoming, budget):
-        rows = [Record(*row) for row in db.execute("SELECT id,target,volume,at,length(body) FROM snaps")]
+        pins = pinned_sizes(db)
+        rows = [Record(*row) for row in db.execute("SELECT id,target,volume,at,length(body) FROM snaps")
+                if row[0] not in pins]
         if incoming is not None:
             rows.append(incoming)
-        remove = prune_ids(rows, now, budget, incoming.key if incoming else None)
+        remove = prune_ids(rows, now, budget - sum(pins.values()), incoming.key if incoming else None)
         db.executemany("DELETE FROM snaps WHERE id=?", ((key,) for key in remove))
 
     @staticmethod
@@ -303,7 +321,8 @@ class History:
         available = cls._available_pages(db, limit)
         if available >= wanted:
             return
-        rows = [Record(*row) for row in db.execute("SELECT id,target,volume,at,length(body) FROM snaps")]
+        rows = [Record(*row) for row in db.execute("""SELECT id,target,volume,at,length(body) FROM snaps
+                                                    WHERE id NOT IN (SELECT id FROM snapshot_pins)""")]
         if incoming is not None and not elective:
             rows.append(incoming)
         sizes = {row.key: row.size for row in rows}

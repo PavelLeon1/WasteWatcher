@@ -207,6 +207,8 @@ public sealed partial class MainWindow
         PlanHint.Text = info.Legacy ? "Прежняя версия использует сбалансированный профиль." : "Одна база для всех областей";
         StorageUsage.Text = $"Занято {Size(info.Used)} из {Size(info.Budget)}  ·  {info.Used / (double)info.Budget:P0}";
         StorageMeter.Value = Math.Min(1, info.Used / (double)info.Budget);
+        PinUsage.Text = $"Закреплено снимков — {info.PinnedCount}  ·  {Size(info.PinnedBytes)} из {Size(info.PinBudget)}. " +
+            "Входят в общий объём и хранятся до снятия закрепления.";
         RetentionRules.Header = $"До {info.Days} дней  ·  Правила прореживания";
         DatabaseSize.Text = $"Снимков во всех областях — {info.Count}. Файл базы занимает {Size(info.Database)} с учётом индексов, опросов и страниц для повторного использования.";
         var losses = info.Drives.Where(d => d.Loss.HasValue)

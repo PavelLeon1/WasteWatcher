@@ -1,11 +1,13 @@
 namespace WasteWatcher.Desktop;
 
-internal sealed record BridgeResponse(int Version, Dashboard? Data, DiskReport[]? Reports, ObserverInfo? Observer);
+internal sealed record BridgeResponse(int Version, Dashboard? Data, DiskReport[]? Reports, ObserverInfo? Observer,
+    string? Pin, long PinBudget);
 
 internal sealed record ObserverInfo(string Target, bool Available, bool Running, bool Fresh, double? Beat,
     string Note, bool Legacy, bool Paused, double? Started, bool Login, string Startup, int Interval,
     string Profile, bool Alerts, long? Loss, long Used, int Count, long Budget, int Days, long Database,
-    RecentSnapshot[] Recent, DriveStatus[] Drives, string Speed = "auto");
+    RecentSnapshot[] Recent, DriveStatus[] Drives, string Speed = "auto",
+    int PinnedCount = 0, long PinnedBytes = 0, long PinBudget = 0);
 
 internal sealed record DriveStatus(string Target, bool Available, string Note, long? Free, double? SampleAt,
     long? Loss, RecentSnapshot[] Recent);
@@ -58,11 +60,11 @@ internal sealed record AllocationRow(string Name, long Bytes);
 internal sealed record WindowsReport(double At, bool Included, long? System, long? Ntfs, long? Directories,
     long? Streams, long? Shadow, long? ShadowUsed, long? Drift);
 
-internal sealed record SnapshotChoice(string Key, double At, long Number)
+internal sealed record SnapshotChoice(string Key, double At, long Number, bool Pinned)
 {
     public DateTime Day => DateTimeOffset.FromUnixTimeSeconds((long)At).LocalDateTime.Date;
 
-    public string Label => $"{Display.Stamp(At, "HH:mm:ss")}     ·     № {Number}";
+    public string Label => $"{Display.Stamp(At, "HH:mm:ss")}     ·     № {Number}" + (Pinned ? "   ·   Закреплён" : "");
 }
 
 internal sealed record Comparison(

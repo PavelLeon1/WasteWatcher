@@ -39,21 +39,53 @@ class ExpiredSelection(ValueError):
     """The selected snapshot is no longer available for the current area."""
 
 
+def _area(db, now, drive):
+    state = db.execute("SELECT target,beat,stop FROM monitor WHERE id=1").fetchone()
+    active = views.observer_fresh(state, now) and not state[2]
+    target = state[0] if active else history.preferences(db)[0]
+    if drive is not None:
+        volumes = {name: key for name, key, _ in history.extra_drives(db, target)}
+        if drive not in volumes:
+            raise ExpiredSelection()
+        area = os.path.normcase(drive), volumes[drive]
+    elif target:
+        root = checked_root(target)
+        area = os.path.normcase(str(root)), str(root.stat().st_dev)
+    else:
+        area = db.execute("SELECT target,volume FROM snaps ORDER BY at DESC,id DESC LIMIT 1").fetchone()
+    return area, active
+
+
+def set_pin(directory, selection, volume, pinned, drive=None):
+    """Проверяем том и ключ целиком под блокировкой записи. Повтор команды безопасен."""
+    if type(pinned) is not bool or not isinstance(selection, str) or not isinstance(volume, str):
+        raise ValueError("Invalid pin request")
+    key = int(selection.partition("@")[0])
+    store = history.History(directory, existing=True, timeout=3)
+    with store.connection() as db:
+        db.execute("PRAGMA trusted_schema=OFF")
+        db.execute("BEGIN IMMEDIATE")
+        area, _ = _area(db, time.time(), drive)
+        if not area or area[1] != volume:
+            raise ExpiredSelection()
+        row = db.execute("""SELECT at,length(body) FROM snaps
+                            WHERE id=? AND target=? AND volume=?""", (key, *area)).fetchone()
+        if not row or selection != f"{key}@{row[0]!r}":
+            raise ExpiredSelection()
+        if pinned:
+            sizes = history.pinned_sizes(db)
+            if key not in sizes and sum(sizes.values()) + row[1] > history.PIN_BUDGET:
+                return "limit"
+            db.execute("INSERT OR IGNORE INTO snapshot_pins(id) VALUES(?)", (key,))
+        else:
+            db.execute("DELETE FROM snapshot_pins WHERE id=?", (key,))
+    return "pinned" if pinned else "unpinned"
+
+
 def _read(directory, selection, now, compare=None, drive=None):
     with observer_controls.reader(directory) as db:
-        state = db.execute("SELECT target,beat,stop FROM monitor WHERE id=1").fetchone()
-        active = views.observer_fresh(state, now) and not state[2]
-        target = state[0] if active else history.preferences(db)[0]
-        if drive is not None:
-            volumes = {name: key for name, key, _ in history.extra_drives(db, target)}
-            if drive not in volumes:
-                raise ExpiredSelection()
-            area = os.path.normcase(drive), volumes[drive]
-        elif target:
-            root = checked_root(target)
-            area = os.path.normcase(str(root)), str(root.stat().st_dev)
-        else:
-            area = db.execute("SELECT target,volume FROM snaps ORDER BY at DESC,id DESC LIMIT 1").fetchone()
+        area, active = _area(db, now, drive)
+        pins = history.pinned_sizes(db)
         # snap_time covers this query. The list needs no snapshot bodies.
         index = db.execute("SELECT id,at FROM snaps WHERE target=? AND volume=? "
                            "ORDER BY at DESC,id DESC", area).fetchall() if area else []
@@ -83,7 +115,7 @@ def _read(directory, selection, now, compare=None, drive=None):
         if (os.path.normcase(snap.root), snap.volume, snap.finished) != (*area, at):
             raise ValueError("Snapshot mismatch")
         snaps.append(snap)
-    choices = [{"key": key, "at": at, "number": row_id}
+    choices = [{"key": key, "at": at, "number": row_id, "pinned": row_id in pins}
                for key, (row_id, at) in zip(keys, index)]
     return snaps, choices, position, samples, active
 
@@ -203,12 +235,18 @@ def main():
     parser.add_argument("--snapshot")
     parser.add_argument("--compare")
     parser.add_argument("--drive")
+    parser.add_argument("--pin", choices=("on", "off"))
+    parser.add_argument("--volume")
     parser.add_argument("--save-diagnostic", action="store_true")
     parser.add_argument("--observer", action="store_true")
     args = parser.parse_args()
     start = time.perf_counter()
     try:
         directory = args.directory or default_directory()
+        if args.pin:
+            result = set_pin(directory, args.snapshot, args.volume, args.pin == "on", args.drive)
+            print(json.dumps(dict(version=VERSION, pin=result, pinBudget=history.PIN_BUDGET)))
+            return 0
         if args.observer:
             raw = sys.stdin.buffer.readline(65537)
             if len(raw) > 65536 or not raw.endswith(b"\n"):

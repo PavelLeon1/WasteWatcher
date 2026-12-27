@@ -118,6 +118,21 @@ try {
         $null = Wait-WindowElement ObserverMessage 'Снимок сохранён.'
         $null = Wait-WindowElement ScanHeading 'Полный обход*'
         $null = Wait-WindowElement ScanMemory 'Не использован'
+        (Wait-WindowElement HomeTab).GetCurrentPattern([Windows.Automation.SelectionItemPattern]::Pattern).Select()
+        $null = Wait-WindowElement PinButton 'Закрепить снимок*'
+        Invoke-WindowButton PinButton
+        $null = Wait-WindowElement PinButton 'Открепить снимок*'
+        Invoke-WindowButton Refresh
+        Start-Sleep -Milliseconds 400
+        for ($i = 0; $i -lt 40 -and !(Wait-WindowElement PinButton).Current.IsEnabled; $i++) {
+            Start-Sleep -Milliseconds 200
+        }
+        $null = Wait-WindowElement PinButton 'Открепить снимок*'
+        Invoke-WindowButton PinButton
+        Invoke-WindowButton PrimaryButton
+        $null = Wait-WindowElement Status '*откреплён*'
+        Write-Output 'Проверены закрепление, обновление истории и снятие закрепления.'
+        (Wait-WindowElement ObserverTab).GetCurrentPattern([Windows.Automation.SelectionItemPattern]::Pattern).Select()
         Invoke-WindowButton WatchToggle
         $null = Wait-WindowElement WatchTitle 'Наблюдение активно'
         Invoke-WindowButton WatchToggle
@@ -135,6 +150,22 @@ try {
     Write-Output "Обзор доступен через $($timer.ElapsedMilliseconds) мс"
     $null = Wait-WindowElement ChartNote '*— 1'
     Assert-PickerLayout
+    $null = Wait-WindowElement PinButton 'Закрепить снимок № 3'
+    Invoke-WindowButton QuickCompare
+    $null = Wait-WindowElement PeriodDay '*20.12 13:00*'
+    foreach ($id in 'PeriodHour','PeriodThreeDays','PeriodWeek','PeriodMonth') {
+        if ((Wait-WindowElement $id).Current.IsEnabled) { throw "Для $id выбран слишком далёкий снимок" }
+    }
+    Invoke-WindowButton PeriodDay
+    $null = Wait-WindowElement ChartNote '*20.12 13:00*21.12 16:00*'
+    Invoke-WindowButton QuickCompare
+    Invoke-WindowButton CustomPeriod
+    $null = Wait-WindowElement HistoryTitle 'Начало периода'
+    Select-OldestSnapshot
+    Invoke-WindowButton QuickCompare
+    Invoke-WindowButton DefaultPeriod
+    $null = Wait-WindowElement ChartNote '*24 часов*'
+    Write-Output 'Проверены быстрые периоды, отбор по времени и возврат к предыдущему снимку.'
     (Wait-WindowElement ObserverTab).GetCurrentPattern([Windows.Automation.SelectionItemPattern]::Pattern).Select()
     $null = Wait-WindowElement WatchTitle 'Наблюдение остановлено'
     $null = Wait-WindowElement LastCapture '*№ 3'

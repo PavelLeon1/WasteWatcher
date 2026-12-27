@@ -50,12 +50,13 @@ public sealed partial class MainWindow : Window
 
     private async Task LoadAsync(string? key, string? compare = null)
     {
-        if (_loading)
+        if (_loading || _pinning)
         {
             return;
         }
 
         _loading = true;
+        QuickCompare.IsEnabled = PinButton.IsEnabled = false;
         _awaitingFirst = false;
         PendingCard.Visibility = Visibility.Collapsed;
         DriveSelector.IsEnabled = false;
@@ -91,6 +92,7 @@ public sealed partial class MainWindow : Window
             _data = result;
             ShowPage();
             SnapshotChoice selected = result.Choices[result.Position];
+            UpdatePin(selected);
             string area = result.IsVolume && DriveSelector.Visibility != Visibility.Visible ? result.Area + "  ·  " : "";
             PickerLabel.Text = $"{area}№ {selected.Number}  ·  {DayLabel(selected, true)}  {Stamp(selected.At, "HH:mm")}";
             string full = $"{result.Area} · Снимок № {selected.Number} от {Stamp(result.At, "dd.MM.yyyy HH:mm:ss")}";
@@ -139,7 +141,8 @@ public sealed partial class MainWindow : Window
                 }
 
                 Refresh.IsEnabled = true;
-                CompareButton.IsEnabled = _data?.Comparison is not null;
+                QuickCompare.IsEnabled = CompareButton.IsEnabled = _data?.Comparison is not null;
+                PinButton.IsEnabled = _data is not null;
                 ResetPeriod.IsEnabled = true;
                 Picker.IsEnabled = _data is not null;
                 Progress.Visibility = Visibility.Collapsed;
@@ -207,13 +210,13 @@ public sealed partial class MainWindow : Window
         {
             return;
         }
-        foreach (FrameworkElement element in new FrameworkElement[] { PickerBar, BackToEvents, Investigate, ObserverBar })
+        foreach (FrameworkElement element in new FrameworkElement[] { PickerBar, BackToEvents, ComparisonActions, ObserverBar })
         {
             Grid.SetRow(element, narrow ? 1 : 0);
             Grid.SetColumn(element, narrow ? 0 : 1);
         }
 
-        Picker.Width = Math.Clamp(width - 207, 108, 282);
+        Picker.Width = Math.Clamp(width - 251, 108, 282);
         ResizeObserver(width);
         StackColumns(Split, width < 685);
         StackColumns(FlowLabel, width < 488);
@@ -221,7 +224,8 @@ public sealed partial class MainWindow : Window
         StackColumns(FolderValues, width < 488);
         StackColumns(BalanceNumbers, width < 556);
         RingScale.Width = width < 480 ? 100 : 132;
-        Investigate.HorizontalAlignment = narrow ? HorizontalAlignment.Left : HorizontalAlignment.Stretch;
+        ComparisonActions.HorizontalAlignment = narrow ? HorizontalAlignment.Left : HorizontalAlignment.Stretch;
+        ComparisonActions.Orientation = narrow && width >= 340 ? Orientation.Horizontal : Orientation.Vertical;
         PickerBar.HorizontalAlignment = narrow ? HorizontalAlignment.Left : HorizontalAlignment.Right;
         DriveIcon.Visibility = width < 500 ? Visibility.Collapsed : Visibility.Visible;
         ModeLabel.Visibility = Navigation.DisplayMode == NavigationViewDisplayMode.Expanded
@@ -312,9 +316,18 @@ public sealed partial class MainWindow : Window
         bool custom = data.CompareKey is not null;
         ResetPeriod.Visibility = custom ? Visibility.Visible : Visibility.Collapsed;
         LossHeading.Text = custom ? "Резкие снижения за выбранный период" : "Резкие снижения за последние 24 часа до снимка";
-        string period = custom && data.Comparison is Comparison pair
-            ? $"{Stamp(pair.Start)} — {Stamp(data.At)}"
-            : "До 24 часов перед снимком";
+        string period = "До 24 часов перед снимком";
+        if (custom && data.Comparison is Comparison pair)
+        {
+            period = PeriodLabel(pair.Start, data.At);
+            // Срок хранения минутных опросов может быть короче интервала между закреплёнными снимками.
+            if (data.Points.Length > 0 && data.Points[0].At > pair.Start)
+            {
+                string since = Stamp(data.Points[0].At, "dd.MM.yyyy HH:mm");
+                period += $"  ·  Опросы доступны с {since}";
+                LossHeading.Text = $"Резкие снижения по доступным опросам с {since}";
+            }
+        }
         ChartNote.Text = data.Points.Length < 2
             ? "Для графика нужно хотя бы два опроса диска."
             : $"{period}  ·  Перерывов в наблюдении — {data.Gaps}";
@@ -368,7 +381,7 @@ public sealed partial class MainWindow : Window
             _ => "Свободное место на диске не изменилось"
         };
         PresentReasons(pair);
-        Interval.Text = $"{Stamp(pair.Start)} — {Stamp(end)}";
+        Interval.Text = PeriodLabel(pair.Start, end);
         FlowGrowth.Text = Delta(pair.Grown);
         FlowShrink.Text = Delta(-pair.Shrunk);
         FlowChange.Text = Delta(pair.Change);
