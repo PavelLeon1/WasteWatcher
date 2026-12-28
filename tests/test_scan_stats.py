@@ -1,9 +1,10 @@
 from pathlib import Path
 import tempfile
+import threading
 import unittest
 from unittest.mock import patch
 
-from watcher import history, observer_controls, usn
+from watcher import history, observer_controls, resources, scanning, usn
 from watcher.scanning import MIB, Snapshot
 
 
@@ -69,6 +70,36 @@ class ScanStatsTests(unittest.TestCase):
 
     def latest(self):
         return observer_controls.overview(self.store.directory, True)["recent"][0]["stats"]
+
+    def test_resources_are_optional_validated_and_pruned_with_snapshot(self):
+        readings = dict(availableMiB=377, memoryLimited=4, minFrequency=8,
+                        maxFrequency=100, busyFrequency=17, lowBusyStreak=3)
+        self.add(resources=readings)
+        self.assertEqual(self.latest()["resources"], readings)
+        with self.store.connection() as db:
+            db.execute("UPDATE scan_resources SET busy_frequency=101")
+        self.assertIsNone(self.latest()["resources"])
+        self.add()
+        self.assertIsNone(self.latest()["resources"])
+        with self.store.connection() as db:
+            db.execute("DELETE FROM snaps WHERE id=1")
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM scan_resources").fetchone()[0], 0)
+            db.execute("DROP TABLE scan_resources")
+        self.assertIsNone(self.latest()["resources"])
+        self.assertEqual(self.latest()["measured"], 40)
+
+    def test_capture_low_memory_preserves_snapshot_and_reports_missing_frequency(self):
+        (self.root / "sample").write_bytes(b"test")
+        pace = scanning.BackgroundPace(threading.Event(), "auto")
+        with (patch.object(resources, "memory_sample", return_value=(377*MIB, 8000*MIB)),
+              patch.object(resources.Frequency, "open")):
+            snap = self.store.capture(self.root, pace=pace)
+        result = self.latest()
+        self.assertEqual(result["measured"], 1)
+        self.assertEqual(result["resources"]["availableMiB"], 377)
+        self.assertGreater(result["resources"]["memoryLimited"], 0)
+        self.assertIsNone(result["resources"]["minFrequency"])
+        self.assertEqual(self.store.load(1).folders, snap.folders)
 
     def test_only_same_volume_scope_power_speed_and_worker(self):
         self.add()

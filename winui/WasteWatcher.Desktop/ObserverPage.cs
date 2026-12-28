@@ -73,6 +73,42 @@ public sealed partial class MainWindow
             ? $"Относительно полного обхода № {prior.Number}  ·  Время {ScanDifference(stats.ElapsedMs, prior.ElapsedMs)}  ·  Время процессора {ScanDifference(stats.CpuMs, prior.CpuMs)}"
             : stats.ReusedDirs > 0 ? "В истории нет полного обхода в том же режиме."
             : stats.CacheBytes > 0 ? "Кэш подготовлен для следующих обходов." : "Обход выполнен без кэша.";
+        ShowResources(stats.Resources);
+    }
+
+    private void ShowResources(ScanResources? resources)
+    {
+        ResourceDetails.Visibility = resources is null ? Visibility.Collapsed : Visibility.Visible;
+        if (resources is null)
+        {
+            return;
+        }
+
+        AvailableMemory.Text = resources.AvailableMiB is int memory
+            ? $"Минимум доступной ОЗУ  ·  {Size(memory * 1048576L)}"
+            : "Данные об оперативной памяти недоступны";
+        if (resources.MemoryLimited > 0)
+        {
+            AvailableMemory.Text += "  ·  Обход замедлен из-за нехватки памяти";
+        }
+
+        if (resources.MinFrequency is not int low || resources.MaxFrequency is not int high)
+        {
+            ProcessorFrequency.Text = "Нет замеров частоты процессора";
+            return;
+        }
+
+        string range = low == high ? $"{low}" : $"{low}–{high}";
+        ProcessorFrequency.Text = $"Частота процессора  ·  {range}% от максимальной";
+        if (resources.BusyFrequency is int busy)
+        {
+            ProcessorFrequency.Text += $"  ·  При загрузке от 70% минимум {busy}%";
+        }
+
+        if (resources.LowBusyStreak >= 3)
+        {
+            ProcessorFrequency.Text += "\nЧастота оставалась низкой под нагрузкой. Причина неизвестна.";
+        }
     }
 
     private async void RefreshObserver(object sender, RoutedEventArgs args)
@@ -248,7 +284,7 @@ public sealed partial class MainWindow
             {
                 "quiet" => "Меньше нагрузка на процессор, дольше обход.",
                 "adaptive" => "Темп зависит от нагрузки на процессор и заряда батареи.",
-                _ => "От сети без пауз. На батарее скорость подстраивается под нагрузку и заряд."
+                _ => "От сети — полная скорость, кроме высокой нагрузки или нехватки памяти. На батарее темп зависит и от заряда."
             };
             PlanChoice.SelectedIndex = Array.IndexOf(_profiles, info.Legacy ? "balanced" : info.Profile);
             if (!AreaChoice.IsDropDownOpen)

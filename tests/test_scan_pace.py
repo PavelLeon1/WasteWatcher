@@ -7,6 +7,40 @@ from watcher import platform_io, scanning
 
 
 class PaceTests(unittest.TestCase):
+    def test_sustained_overload_limits_even_mains_until_stable_cooldown(self):
+        for mode in ("auto", "adaptive", "quiet"):
+            with patch.object(scanning, "load_sample", return_value=(0, 100, True)):
+                pace = scanning.BackgroundPace(Mock(), mode)
+
+            def update(load):
+                idle, total, _ = pace.sample
+                pace._update_budget((idle + 100 - load, total + 100, True))
+
+            for load in (99, 97, 84, 85, 95):
+                update(load)
+                self.assertFalse(pace.overloaded)
+                if mode == "auto":
+                    self.assertEqual(pace.budget, 1)
+            for load in (88, 82, 70, 60, 75, 50, 20, 40, 30):
+                update(load)
+                self.assertTrue(pace.overloaded)
+                self.assertEqual(pace.budget, .20)
+            update(70)
+            self.assertFalse(pace.overloaded)
+            self.assertEqual(pace.limited_samples, 9)
+            self.assertEqual(pace.peak_load, 99)
+            self.assertEqual(pace.budget, 1 if mode == "auto" else .25)
+
+    def test_missing_counters_do_not_count_as_recovery(self):
+        with patch.object(scanning, "load_sample", return_value=(0, 0, True)):
+            pace = scanning.BackgroundPace(Mock(), "auto")
+        for i in range(1, 4):
+            pace._update_budget((0, i, True))
+        for sample in [None, (1, 1, True), (2, 1, True), (999, 2, True)]:
+            pace._update_budget(sample)
+        self.assertTrue(pace.overloaded)
+        self.assertEqual(pace.budget, .2)
+
     def test_budget_respects_load_power_and_available_cores(self):
         previous = (1000, 2000, True)
         for sample, cores, expected in [

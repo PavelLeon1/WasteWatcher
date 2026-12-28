@@ -1,4 +1,5 @@
 import base64
+from contextlib import contextmanager
 import heapq
 from itertools import chain
 import logging
@@ -9,7 +10,7 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from . import accounting, usn
+from . import accounting, resources, usn
 from .platform_io import (ChangedFile, ExcludedDirectory, check_directory_chain, checked_directory,
                           file_measure, indirect_reason, load_sample, space, volume_space)
 
@@ -73,6 +74,54 @@ class BackgroundPace:
             self.budget = 1.0
         self.next_sample = self.wall + 1
         self.slow = self.medium = self.fast = 0
+        self.overloaded = False
+        self.busy_samples = self.cool_samples = self.limited_samples = 0
+        self.peak_load = 0
+        self.resources = None
+
+    @contextmanager
+    def observe(self):
+        self.resources = resources.Resources()
+        with self.resources.observe():
+            if self.resources.low:
+                self.budget = 0.20
+            yield
+
+    def _update_budget(self, sample):
+        previous = self.sample
+        self.sample = sample
+        if self._power(sample) != self.power:
+            self.power = "mixed"
+
+        # Учитываем занятость всех процессоров, включая сам обход. Разовые пики
+        # не замедляют его. Разные пороги не дают скорости прыгать каждую секунду.
+        load = None
+        if previous is not None and sample is not None:
+            idle = sample[0] - previous[0]
+            total = sample[1] - previous[1]
+            if total > 0 and 0 <= idle <= total:
+                load = 100 * (total - idle) / total
+                self.peak_load = max(self.peak_load, round(load))
+        self.busy_samples = self.busy_samples + 1 if load is not None and load >= 85 else 0
+        self.cool_samples = self.cool_samples + 1 if load is not None and load <= 70 else 0
+        if self.busy_samples >= 3:
+            self.overloaded = True
+        elif self.cool_samples >= 5:
+            self.overloaded = False
+
+        if self.overloaded:
+            self.budget = 0.20
+            self.limited_samples += 1
+        elif self.speed == "auto" and sample and sample[2]:
+            self.budget = 1.0
+        elif self.speed == "quiet" or (self.speed == "auto" and previous and previous[2]):
+            self.budget = 0.25
+        else:
+            self.budget = _cpu_budget(previous, sample, self.cores)
+        if self.resources is not None:
+            self.resources.sample(load)
+            if self.resources.low:
+                self.budget = min(self.budget, 0.20)
 
     @staticmethod
     def _power(sample):
@@ -89,19 +138,7 @@ class BackgroundPace:
         if elapsed < 0.025:
             return
         if now >= self.next_sample:
-            sample = load_sample(maximum_on_ac=self.speed == "auto")
-            if self._power(sample) != self.power:
-                self.power = "mixed"
-            if self.speed == "auto" and sample and sample[2]:
-                self.budget = 1.0
-            elif self.speed == "quiet":
-                self.budget = 0.25
-            elif self.speed == "auto" and self.sample and self.sample[2]:
-                # После отключения сети нужен первый настоящий отсчёт CPU.
-                self.budget = 0.25
-            else:
-                self.budget = _cpu_budget(self.sample, sample, self.cores)
-            self.sample = sample
+            self._update_budget(load_sample(maximum_on_ac=self.speed == "auto"))
             self.next_sample = now + 1
             if self.budget <= 0.25:
                 self.slow += 1
@@ -297,7 +334,7 @@ def scan(root, private_dir, cancelled=lambda: False, progress=lambda files, fold
             # replaced by a junction since it was first enumerated.
             try:
                 stage = time.perf_counter()
-                directory_info = check_directory_chain(chain)
+                directory_info = check_directory_chain(chain, volume_scan=whole_drive)
                 checked_parts += len(chain)
             except ExcludedDirectory as exc:
                 issue(key, "tree", exc.reason)
@@ -449,7 +486,8 @@ def scan(root, private_dir, cancelled=lambda: False, progress=lambda files, fold
              time.perf_counter() - started, validation_s, checked_parts, listing_s,
              measure_s, measured, getattr(pace, "waited", 0.0))
     if isinstance(pace, BackgroundPace):
-        LOG.info("scan pace samples slow=%d medium=%d fast=%d", pace.slow, pace.medium, pace.fast)
+        LOG.info("scan pace samples slow=%d medium=%d fast=%d cpu_peak_pct=%d overload_samples=%d",
+                 pace.slow, pace.medium, pace.fast, pace.peak_load, pace.limited_samples)
     LOG.info("scan complete files=%d folders=%d incomplete=%d shared_files=%d duration=%.2fs",
              count, len(snap.folders), len(snap.holes), len(seen_links), snap.finished - snap.started)
     return snap

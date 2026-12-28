@@ -26,6 +26,9 @@ def populate(directory):
                      measured=125 if incremental else 1000, reused=875 if incremental else 0,
                      reused_dirs=40 if incremental else 0, cache_bytes=15 * MIB,
                      speed="auto", background=1, power="mains")
+        if incremental:
+            stats["resources"] = dict(availableMiB=377, memoryLimited=4, minFrequency=8,
+                                      maxFrequency=100, busyFrequency=17, lowBusyStreak=3)
         db.save(Snapshot(root, volume, end - 35, end, free=free * MIB, capacity=capacity,
                          folders={key: [size * MIB, size * MIB, 1] for key, size in sizes.items()},
                          free_min=free * MIB, free_max=free * MIB), stats=stats)

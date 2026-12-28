@@ -15,12 +15,15 @@ internal sealed record DriveStatus(string Target, bool Available, string Note, l
 internal sealed record RecentSnapshot(long Number, double At, ScanStats? Stats = null);
 
 internal sealed record ScanStats(long ElapsedMs, long CpuMs, long Measured, long Reused, long ReusedDirs,
-    long CacheBytes, ScanBaseline? Baseline)
+    long CacheBytes, ScanBaseline? Baseline, ScanResources? Resources = null)
 {
     public string Kind => ReusedDirs > 0 ? "Инкрементальный" : "Полный";
 }
 
 internal sealed record ScanBaseline(long Number, long ElapsedMs, long CpuMs);
+
+internal sealed record ScanResources(int? AvailableMiB, int MemoryLimited, int? MinFrequency,
+    int? MaxFrequency, int? BusyFrequency, int LowBusyStreak);
 
 internal sealed record DiskReport(string Drive, string Volume, double Start, double Low, long Drop,
     long Recovered, long Lost, long Skipped, long Missed, DiskCandidate[] Candidates);

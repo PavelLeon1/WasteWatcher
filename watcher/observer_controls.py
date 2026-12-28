@@ -90,6 +90,31 @@ def configure_drive(directory, primary, value, enabled):
         db.execute("INSERT OR REPLACE INTO watch_options VALUES(1,?,?,?,?)", (str(primary), interval, profile, alerts))
 
 
+def scan_resources(db, number):
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='scan_resources'").fetchone():
+        return None
+    row = db.execute("""SELECT available_mib,memory_limited,min_frequency,max_frequency,
+                               busy_frequency,low_busy_streak FROM scan_resources WHERE id=?""",
+                     (number,)).fetchone()
+    if not row:
+        return None
+    available, limited, low, high, busy, streak = row
+    if any(type(n) is not int or not 0 <= n < 2**31 for n in (limited, streak)):
+        return None
+    if available is not None and (type(available) is not int or not 0 <= available < 2**31):
+        return None
+    if any(type(n) is not int or not 1 <= n <= 1000 for n in (low, high, busy) if n is not None):
+        return None
+    if (low is None) != (high is None) or (low is not None and low > high):
+        return None
+    if busy is not None and (low is None or not low <= busy <= high):
+        return None
+    if streak and (busy is None or busy > 50):
+        return None
+    return dict(availableMiB=available, memoryLimited=limited, minFrequency=low, maxFrequency=high,
+                busyFrequency=busy, lowBusyStreak=streak)
+
+
 def scan_stats(db, key, volume, number):
     """Читаем только счётчики последнего снимка. Старая история остаётся доступной."""
     if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='scan_stats'").fetchone():
@@ -100,7 +125,8 @@ def scan_stats(db, key, volume, number):
         return None
     elapsed, cpu, measured, reused, directories, storage, speed, background, power = row
     result = dict(elapsedMs=elapsed, cpuMs=cpu, measured=measured, reused=reused,
-                  reusedDirs=directories, cacheBytes=storage, baseline=None)
+                  reusedDirs=directories, cacheBytes=storage, baseline=None,
+                  resources=scan_resources(db, number))
     if directories and power in ("mains", "battery", "limited"):
         # Ручные замеры и замеры других томов не служат базой для фонового обхода.
         prior = db.execute("""SELECT s.id,m.elapsed_ms,m.cpu_ms FROM snaps s

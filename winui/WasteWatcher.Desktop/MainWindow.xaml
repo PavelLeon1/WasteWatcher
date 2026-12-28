@@ -238,6 +238,11 @@
                                 <Border Height="1" Background="{ThemeResource DividerStrokeColorDefaultBrush}" />
                                 <TextBlock x:Name="ScanSavings" TextWrapping="Wrap" FontWeight="SemiBold" />
                                 <TextBlock x:Name="ScanReference" Style="{StaticResource Hint}" />
+                                <StackPanel x:Name="ResourceDetails" Visibility="Collapsed" Spacing="6">
+                                    <Border Height="1" Background="{ThemeResource DividerStrokeColorDefaultBrush}" />
+                                    <TextBlock x:Name="AvailableMemory" TextWrapping="Wrap" />
+                                    <TextBlock x:Name="ProcessorFrequency" Style="{StaticResource Hint}" TextWrapping="Wrap" />
+                                </StackPanel>
                             </StackPanel>
                         </Border>
                         <Border x:Name="DriveCard" Style="{StaticResource Card}" Visibility="Collapsed">

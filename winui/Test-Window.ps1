@@ -175,6 +175,8 @@ try {
     $null = Wait-WindowElement ScanMemory '15,0 МиБ'
     $null = Wait-WindowElement ScanSavings '*87,5*'
     $null = Wait-WindowElement ScanReference '*№ 2*72,0*70,0*'
+    $null = Wait-WindowElement AvailableMemory '*377,0 МиБ*нехватки памяти*'
+    $null = Wait-WindowElement ProcessorFrequency '*8–100%*17%*низкой под нагрузкой*'
     if ((Wait-WindowElement StartupSwitch).Current.IsEnabled) { throw 'Изолированный запуск допускает изменение автозагрузки' }
     Invoke-WindowButton IntervalLink
     $null = Wait-WindowElement StorageUsage '*384*'

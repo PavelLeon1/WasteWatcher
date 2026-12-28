@@ -10,7 +10,7 @@ from contextlib import ExitStack
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from . import usn
+from . import resources, usn
 from .drops import DROP, Drop, DropWindow
 from .history import Busy, INTERVALS, PROJECT, exclusive, prepare, setup_log
 from .platform_io import ChangeSignal, background_priority, checked_directory, monitor_stop, space
@@ -338,6 +338,12 @@ def _monitor(history, path, stop, login):
                         job = worker.submit(background_capture, history, active.root, cancel, active.expected,
                                             active.cache, state[7])
                 if now >= next_heartbeat:
+                    # Активный кэш принадлежит рабочему потоку до завершения задания.
+                    memory = resources.memory_sample()
+                    if memory and memory[0] <= resources.low_threshold(memory[1]):
+                        for target in targets.values():
+                            if target is not active:
+                                target.cache.release_saved()
                     try:
                         store("heartbeat", heartbeat)
                     except (sqlite3.DatabaseError, OSError) as exc:

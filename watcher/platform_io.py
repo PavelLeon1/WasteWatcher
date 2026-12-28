@@ -91,15 +91,21 @@ def checked_directory(path):
     return root, check_directory_chain((*reversed(root.parents), root))
 
 
-def check_directory_chain(chain):
+def check_directory_chain(chain, *, volume_scan=False):
     """Recheck a full chain of absolute paths, from the drive to the leaf."""
     root = chain[-1]
     if os.name == "nt" and (root.drive.startswith("\\") or len(root.drive) != 2):
         raise ValueError("Выберите каталог на локальном диске.")
     if os.name == "nt" and drive_type(root.anchor) == 4:  # DRIVE_REMOTE
         raise ValueError("Сетевые диски исключены из локального наблюдения.")
+    # При обходе тома у каждого предка заново запрашиваем те же lstat-данные.
+    # Простые каталоги не требуют разбора признаков ссылок и облачных файлов.
+    fast = volume_scan and os.name == "nt"
+    special = INDIRECT_FLAGS | RECALL_ON_OPEN
     for part in chain:
-        info = part.lstat()
+        info = os.lstat(str(part)) if fast else part.lstat()
+        if fast and stat.S_ISDIR(info.st_mode) and not info.st_file_attributes & special:
+            continue
         reason = indirect_reason(info, path=part)
         if reason or not stat.S_ISDIR(info.st_mode):
             raise ExcludedDirectory(part, reason or "не каталог")
@@ -231,9 +237,9 @@ def load_sample(*, maximum_on_ac=False):
         return None
     # На стационарных ПК состояние сети иногда неизвестно при явном отсутствии батареи.
     mains = power.ac == 1 or (power.battery & 0xff) == 128
-    if mains and maximum_on_ac:
-        return 0, 0, True
-    if power.saver or (not mains and (power.ac != 0 or not 25 < power.percent <= 100)):
+    if power.saver and not (mains and maximum_on_ac):
+        return None
+    if not mains and (power.ac != 0 or not 25 < power.percent <= 100):
         return None
     idle, kernel_time, user = wt.FILETIME(), wt.FILETIME(), wt.FILETIME()
     if not system_times(ct.byref(idle), ct.byref(kernel_time), ct.byref(user)):

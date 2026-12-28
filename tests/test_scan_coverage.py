@@ -11,6 +11,43 @@ from watcher import platform_io, scanning
 
 
 class ScanCoverageTests(unittest.TestCase):
+    @unittest.skipUnless(os.name == "nt", "Windows directory metadata")
+    def test_volume_fast_path_rechecks_each_ancestor_and_rejects_replacement(self):
+        chain = (Path("C:/"), Path("C:/base"), Path("C:/base/child"))
+        directory = SimpleNamespace(st_mode=stat.S_IFDIR, st_file_attributes=0x10)
+        for flags, tag, reason in [
+                (0x410, 0xA0000003, "точка подключения или перенаправления каталога"),
+                (0x410, 0xA000000C, "символическая ссылка"),
+                (0x410, 0x9000001A, "объект облачной синхронизации"),
+                (0x1010, 0, "данные помечены как недоступные локально (OFFLINE)"),
+                (0x400010, 0, "загрузка при обращении к данным")]:
+            changed = SimpleNamespace(st_mode=stat.S_IFDIR, st_file_attributes=flags, st_reparse_tag=tag)
+            with (patch.object(platform_io, "drive_type", return_value=3),
+                  patch.object(os, "lstat", side_effect=[directory]*4 + [changed]) as check):
+                self.assertIs(platform_io.check_directory_chain(chain, volume_scan=True), directory)
+                with self.assertRaises(platform_io.ExcludedDirectory) as error:
+                    platform_io.check_directory_chain(chain, volume_scan=True)
+                self.assertEqual(error.exception.reason, reason)
+                self.assertEqual([x.args[0] for x in check.call_args_list],
+                                 [str(p) for p in chain + chain[:2]])
+
+    @unittest.skipUnless(os.name == "nt", "Windows directory metadata")
+    def test_volume_fast_path_ambiguous_ea_denied_and_remote(self):
+        path = Path("C:/base")
+        info = SimpleNamespace(st_mode=stat.S_IFDIR, st_file_attributes=0x40010)
+        with (patch.object(platform_io, "drive_type", return_value=3) as drive,
+              patch.object(os, "lstat", return_value=info) as check,
+              patch.object(platform_io, "listed_attributes", side_effect=[0x10, 0x40010, PermissionError()])):
+            self.assertIs(platform_io.check_directory_chain((path,), volume_scan=True), info)
+            with self.assertRaises(platform_io.ExcludedDirectory):
+                platform_io.check_directory_chain((path,), volume_scan=True)
+            with self.assertRaises(PermissionError):
+                platform_io.check_directory_chain((path,), volume_scan=True)
+            drive.return_value = 4
+            with self.assertRaises(ValueError):
+                platform_io.check_directory_chain((path,), volume_scan=True)
+            self.assertEqual(check.call_count, 3)
+
     def test_metadata_reasons_are_specific_without_requiring_targets(self):
         cases = (
             (stat.S_IFLNK, 0, 0, "символическая ссылка"),

@@ -8,6 +8,8 @@
 #  ВЫХОДНЫЕ ФАЙЛЫ САМОГО ПРОЕКТА
 # ------------------------------------------------------------
 .wastewatcher/
+usn-?.bin
+usn-*.tmp
 /.wastewatcher-settings/
 /winui/**/bin/
 /winui/**/obj/

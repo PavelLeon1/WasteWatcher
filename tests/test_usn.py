@@ -64,9 +64,16 @@ class JournalTests(unittest.TestCase):
                 ptr._obj.ac, ptr._obj.battery, ptr._obj.saver = ac, battery, 1
                 return True
 
-            with patch.object(platform_io, "power_status", side_effect=read):
+            def times(idle, kernel, user):
+                idle._obj.dwLowDateTime = 10
+                kernel._obj.dwLowDateTime = 30
+                user._obj.dwLowDateTime = 20
+                return True
+
+            with (patch.object(platform_io, "power_status", side_effect=read),
+                  patch.object(platform_io, "system_times", side_effect=times)):
                 self.assertEqual(platform_io.load_sample(maximum_on_ac=True),
-                                 (0, 0, True) if maximum else None)
+                                 (10, 50, True) if maximum else None)
                 self.assertIsNone(platform_io.load_sample())
 
     def test_no_wait_on_mains_and_recheck_after_unplug(self):

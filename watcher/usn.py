@@ -24,7 +24,7 @@ REQUEST = struct.Struct("<qIIQQQHH4x")
 HEADER = struct.Struct("<Qqqq")
 V2 = struct.Struct("<IHHQQqqIIIIHH")
 V3 = struct.Struct("<IHHQQQQqqIIIIHH")
-# Для каждого каталога храним только записи непосредственных детей в памяти.
+# Для каждого каталога храним только записи непосредственных детей.
 # Нулевой ID отмечает каталог. Имена приходят только из проверенного os.scandir.
 ENTRY = struct.Struct("<HQ")
 FILE = struct.Struct("<QQId")
@@ -175,7 +175,7 @@ def touches(data, dirty):
 
 
 class PackedRows:
-    """Плоский индекс по ID и сжатые блоки в порядке обхода. Только в памяти."""
+    """Плоский индекс по ID и сжатые блоки в порядке обхода."""
 
     def __init__(self, limit):
         self.heads = array("I", [0]) * max(1, min(65536, limit // 1024))
@@ -247,10 +247,20 @@ class PackedRows:
 
 
 class Cache:
-    """Один сеанс, один том. Рабочее состояние публикуется только после сохранения снимка."""
+    """Один том. Рабочее состояние публикуется только после сохранения снимка."""
     def __init__(self):
         self.last = None
         self.limit = CACHE_LIMIT
+        self.restore_pending = True
+        self.checkpointed = False
+
+    def release_saved(self):
+        """После сброса восстановление проходит все обычные проверки журнала и тома."""
+        if self.checkpointed and self.last is not None:
+            self.last = None
+            self.restore_pending = True
+            self.checkpointed = False
+            LOG.info("usn checkpoint released reason=low_memory")
 
     def begin(self, root, info, cancelled):
         if os.name != "nt" or root != Path(root.anchor) or io.drive_type(str(root)) != 3:
@@ -290,6 +300,7 @@ class Pass:
     def __init__(self, identity, cursor, previous, now, limit):
         self.identity, self.cursor = identity, cursor
         self.full_at = previous.full_at if previous else now
+        self.full_wall = previous.full_wall if previous else time.time()
         self.opened = previous.opened.copy() if previous else set()
         self.dirty = self.opened.copy()
         self.source = previous.rows if previous else None

@@ -12,11 +12,11 @@ import zlib
 from dataclasses import dataclass
 from pathlib import Path
 
-from . import usn
+from . import usn, usn_store
 from .platform_io import checked_directory, checked_root, indirect, signal_monitor
 from .recovery import StorageOffline, error_code, offline, retry, sqlite_reopen, storage_full, transient
 from .retention import HOUR, LIFETIME, Record, prune_ids
-from .scanning import MIB, Cancelled, Snapshot, scan
+from .scanning import MIB, BackgroundPace, Cancelled, Snapshot, scan
 
 PROJECT = Path(sys.executable).parent if getattr(sys, "frozen", False) else Path(__file__).resolve().parents[1]
 DATA = PROJECT / ".wastewatcher"
@@ -220,6 +220,10 @@ class History:
                     id INTEGER PRIMARY KEY REFERENCES snaps(id) ON DELETE CASCADE,
                     elapsed_ms INTEGER, cpu_ms INTEGER, measured INTEGER, reused INTEGER,
                     reused_dirs INTEGER, cache_bytes INTEGER, speed TEXT, background INTEGER, power TEXT);
+                CREATE TABLE IF NOT EXISTS scan_resources(
+                    id INTEGER PRIMARY KEY REFERENCES snaps(id) ON DELETE CASCADE,
+                    available_mib INTEGER, memory_limited INTEGER, min_frequency INTEGER,
+                    max_frequency INTEGER, busy_frequency INTEGER, low_busy_streak INTEGER);
                 CREATE TABLE IF NOT EXISTS samples(target TEXT, volume TEXT, at REAL, free INTEGER);
                 CREATE INDEX IF NOT EXISTS sample_time ON samples(target, volume, at);
                 CREATE INDEX IF NOT EXISTS sample_expiry ON samples(at);
@@ -404,6 +408,8 @@ class History:
             sizes.extend([scope, scope + len(body)])
             if stats:
                 sizes.append(128)
+                if stats.get("resources"):
+                    sizes.append(128)
         overflow = sum(size // payload for size in sizes)
         bound = overflow + 4 * len(sizes)
         if reclaim:
@@ -419,6 +425,10 @@ class History:
                     db.execute("""INSERT OR REPLACE INTO scan_stats VALUES(
                         :id,:elapsed_ms,:cpu_ms,:measured,:reused,:reused_dirs,:cache_bytes,:speed,:background,:power)""",
                                dict(stats, id=incoming.key))
+                    if stats.get("resources"):
+                        db.execute("""INSERT INTO scan_resources VALUES(
+                            :id,:availableMiB,:memoryLimited,:minFrequency,:maxFrequency,
+                            :busyFrequency,:lowBusyStreak)""", dict(stats["resources"], id=incoming.key))
         except sqlite3.DatabaseError as exc:
             # Do not retry arbitrary disk, integrity or COMMIT errors.
             if attempt >= 2 or free > bound or not storage_full(exc):
@@ -475,15 +485,22 @@ class History:
 
     def capture(self, root, cancelled=lambda: False, progress=lambda files, folders: None, *,
                 pace=None, stop=None, diagnostic=None, expected_volume=None, cache=None):
-        with exclusive(self.directory / "scan.lock"):
+        observe = pace.observe() if isinstance(pace, BackgroundPace) else contextlib.nullcontext()
+        with exclusive(self.directory / "scan.lock"), observe:
             if expected_volume and str(checked_root(root).stat().st_dev) != expected_volume:
                 raise Cancelled()
             LOG.info("scan started")
             started, cpu = time.perf_counter(), time.thread_time()
             stats = {"measured": 0}
             run = None
+            persistent = False
             if cache is not None:
                 root, info = checked_directory(root)
+                persistent = (stop is not None and os.name == "nt" and root == Path(root.anchor)
+                              and usn.io.drive_type(str(root)) == 3)
+                if persistent and cache.restore_pending and cache.last is None:
+                    cache.restore_pending = False
+                    cache.last = usn_store.restore(self, root, info, cache.limit, cancelled)
                 run = cache.begin(root, info, cancelled)
             try:
                 result = scan(root, self.directory, cancelled, progress, pace, journal=run, counters=stats)
@@ -502,6 +519,8 @@ class History:
                          cache_bytes=run.rows.storage_bytes() if run else 0,
                          speed=getattr(pace, "speed", "manual"), background=int(stop is not None),
                          power=getattr(pace, "power", "unknown"))
+            if isinstance(pace, BackgroundPace):
+                stats["resources"] = pace.resources.summary()
             if expected_volume and result.volume != expected_volume:
                 raise Cancelled()
             if diagnostic and not cancelled():
@@ -511,6 +530,9 @@ class History:
             self.save(result, stop=stop, stats=stats)
             if cache is not None:
                 cache.last = run
+                cache.checkpointed = False
+                if persistent and run is not None and not cancelled():
+                    cache.checkpointed = usn_store.save(self, root, run, result.finished, cancelled) is True
             if result.diagnostic:
                 self._remember_report(result)
             return result
