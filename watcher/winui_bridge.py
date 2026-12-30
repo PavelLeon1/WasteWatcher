@@ -13,7 +13,7 @@ import zlib
 from . import diagnostic_history, explanations, history, observer_controls, views
 from .drops import DropWindow, GAP
 from .platform_io import checked_root
-from .scanning import Cancelled, LinkCoverage, SHARED, Snapshot, comparable_folders
+from .scanning import Cancelled, LinkCoverage, MemoryPressure, SHARED, Snapshot, comparable_folders
 
 VERSION = 1
 LIMIT = 8
@@ -190,7 +190,7 @@ def _coverage(snap, measured, extras, reference):
                        shadow=report.get("shadow"), shadowUsed=report.get("shadow_used"),
                        drift=report.get("drift"))
     return dict(measured=measured, windowsApps=snap.package_bytes, skipped=len(snap.holes),
-                excluded=bool(snap.extra_allocations and not extras),
+                excluded=bool(snap.extra_allocations and not extras), warning=views.balance_warning(snap),
                 extras=[dict(name=name, bytes=size) for name, size in
                         sorted(extras.items(), key=lambda row: -row[1])],
                 windows=windows)
@@ -263,6 +263,8 @@ def main():
             print(json.dumps(dict(version=VERSION, reports=reports), allow_nan=False))
             return 0
         data = dashboard(directory, args.snapshot, compare=args.compare, drive=args.drive)
+    except MemoryPressure:
+        return 6
     except Cancelled:
         return 4
     except history.Busy:

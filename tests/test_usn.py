@@ -1,5 +1,6 @@
 import os
 from pathlib import Path
+import stat
 import struct
 import tempfile
 import threading
@@ -21,6 +22,23 @@ def change(number=100, reason=1, major=2):
 
 
 class JournalTests(unittest.TestCase):
+    def test_verification_requires_matching_file_identity_allocation_and_type(self):
+        entry = usn.accounting.DirectoryEntry()
+        entry.file_id, entry.length, entry.allocated = 123, 1234, 4096
+        entry.times[2] = 116444736000000000
+        values = (1234, 4096, 1, 0)
+        self.assertTrue(usn._matches_entry(entry, 123, values))
+        self.assertFalse(usn._matches_entry(entry, 124, values))
+        for changed in [(1235, 4096, 1, 0), (1234, 8192, 1, 0), (1234, 4096, 2, 0),
+                        (1234, 4096, 1, 1)]:
+            self.assertFalse(usn._matches_entry(entry, 123, changed))
+        for attr in (stat.FILE_ATTRIBUTE_COMPRESSED, stat.FILE_ATTRIBUTE_SPARSE_FILE,
+                     stat.FILE_ATTRIBUTE_REPARSE_POINT, stat.FILE_ATTRIBUTE_DIRECTORY):
+            entry.attrs = attr
+            self.assertFalse(usn._matches_entry(entry, 123, values))
+        entry.attrs = stat.FILE_ATTRIBUTE_DIRECTORY | stat.FILE_ATTRIBUTE_REPARSE_POINT
+        self.assertFalse(usn._matches_entry(entry, 0, None))
+
     def test_unnamed_records_and_close_boundary(self):
         for major in [2, 3]:
             with self.subTest(version=major):
@@ -131,6 +149,99 @@ class IncrementTests(unittest.TestCase):
         update = self.run_state(unchanged)
         self.check_equal(self.capture(update), self.capture())
         self.assertEqual(update.reused_files, 1)
+
+    def verified_pass(self, previous, age=usn.VERIFY_AFTER):
+        return usn.Pass(previous.identity, previous.cursor, previous, time.monotonic(),
+                        usn.CACHE_LIMIT, age=age)
+
+    @unittest.skipUnless(os.name == "nt", "Windows")
+    def test_verification_propagates_memory_pressure_without_reuse(self):
+        base = self.run_state()
+        self.capture(base)
+        checked = self.verified_pass(base)
+
+        def interrupt():
+            raise scanning.MemoryPressure()
+
+        with self.assertRaises(scanning.MemoryPressure):
+            checked.lookup(self.a.parent.lstat(), self.a.parent, interrupt)
+        self.assertEqual(checked.reused, 0)
+        self.assertEqual(base.verified_age, 0)
+
+    @unittest.skipUnless(os.name == "nt", "Windows")
+    def test_verified_walk_detects_changes_even_without_dirty_ids(self):
+        base = self.run_state()
+        original = self.capture(base)
+        checked = self.verified_pass(base)
+        self.check_equal(self.capture(checked), original)
+        self.assertGreater(checked.checked, 0)
+        self.assertGreater(checked.reused_files, 0)
+        # Обычный mtime каталога не обязан меняться при перезаписи данных файла.
+        info = self.a.parent.stat()
+        self.a.write_bytes(b"small")
+        os.utime(self.a.parent, ns=(info.st_atime_ns, info.st_mtime_ns))
+        update = self.verified_pass(base)
+        result = self.capture(update)
+        self.check_equal(result, self.capture())
+        self.assertGreater(update.rechecked, 0)
+        self.assertLess(update.reused_files, checked.reused_files)
+
+    @unittest.skipUnless(os.name == "nt", "Windows")
+    def test_verified_fallback_handles_links_and_listing_failure(self):
+        os.link(self.a, self.root / "ещё" / "link")
+        base = self.run_state()
+        self.capture(base)
+        checked = self.verified_pass(base)
+        self.check_equal(self.capture(checked), self.capture())
+        self.assertEqual(checked.reused_files, 1)
+        with patch.object(usn.accounting, "directory_handle", side_effect=PermissionError()):
+            denied = self.verified_pass(base)
+            self.check_equal(self.capture(denied), self.capture())
+            self.assertEqual(denied.reused_files, 0)
+
+    @unittest.skipUnless(os.name == "nt", "Windows")
+    def test_checked_pass_refresh_window_does_not_move_full_deadline(self):
+        base = self.run_state()
+        self.capture(base)
+        verified = self.verified_pass(base)
+        self.capture(verified)
+        self.assertFalse(self.verified_pass(verified, 2*usn.VERIFY_AFTER - 1).verify)
+        again = self.verified_pass(verified, 2*usn.VERIFY_AFTER)
+        self.assertTrue(again.verify)
+        self.assertEqual((again.full_wall, again.full_at), (base.full_wall, base.full_at))
+
+    @unittest.skipUnless(os.name == "nt", "Windows")
+    def test_adaptive_limits_and_fresh_open_file_state(self):
+        cache = usn.Cache()
+        old = self.run_state()
+        self.capture(old)
+        cache.last = old
+        old.opened.add(111)
+        root = Path(self.root.anchor)
+        with patch.object(usn, "Journal") as factory, patch.object(usn.io, "drive_type", return_value=3):
+            journal = factory.return_value.__enter__.return_value
+            journal.query.return_value = usn.Cursor(1, 0, old.cursor.end + usn.EXTENDED_RANGE)
+            self.assertFalse(cache.begin(root, self.info, lambda: False).verify)
+            old.full_at -= usn.VERIFY_AFTER
+            checked = cache.begin(root, self.info, lambda: False)
+            self.assertTrue(checked.verify)
+            self.assertIn(111, checked.dirty)
+            journal.query.return_value = usn.Cursor(1, 0, old.cursor.end + usn.EXTENDED_RANGE + 1)
+            self.assertIsNone(cache.begin(root, self.info, lambda: False).source)
+            self.assertEqual(journal.read.call_args.args[1], 0)
+            journal.query.return_value = usn.Cursor(1, 0, old.cursor.end + 1)
+            def read(cursor, start, opened, dirty, cancelled):
+                if dirty is not None:
+                    dirty.update((112, 113))
+                else:
+                    opened.add(114)
+            journal.read.side_effect = read
+            with patch.object(usn, "EXTENDED_IDS", 2):
+                full = cache.begin(root, self.info, lambda: False)
+                self.assertIsNone(full.source)
+                self.assertEqual(full.opened, {114})
+            old.full_wall -= usn.MAX_AGE
+            self.assertIsNone(cache.begin(root, self.info, lambda: False).source)
 
     def test_hard_link_in_another_folder_and_rename(self):
         other = self.root / "ещё" / "alias"

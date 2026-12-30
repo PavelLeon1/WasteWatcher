@@ -215,6 +215,7 @@ public sealed partial class MainWindow
         IntervalLink.Content = $"{(seconds < 3600 ? "30 минут" : seconds == 3600 ? "1 час" : $"{seconds / 3600} часа")}  ›";
         double due = (last?.At ?? 0) + seconds;
         NextCapture.Text = !info.Fresh || info.Paused ? "По запросу" : info.Note == "сканирование" ? "Идёт обход"
+            : info.Note == "обход отложен до восстановления доступной памяти" ? "После освобождения ОЗУ"
             : last is null || due <= DateTimeOffset.Now.ToUnixTimeSeconds() ? "По расписанию" : $"≈ {Stamp(due, "HH:mm")}";
         WatchNote.Text = !info.Available ? "Область недоступна. Проверьте подключение диска."
             : info.Paused ? "Опросы и новые обходы приостановлены. Начатый обход завершится штатно."
@@ -432,6 +433,10 @@ public sealed partial class MainWindow
                 "speed" => "Скорость изменится со следующего обхода.",
                 _ => ""
             });
+        }
+        catch (LowMemoryException)
+        {
+            Message("Недостаточно оперативной памяти. Снимок не сохранён. Повторите замер позже.");
         }
         catch (ObserverBusyException)
         {

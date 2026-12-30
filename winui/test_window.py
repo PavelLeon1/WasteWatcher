@@ -31,7 +31,7 @@ def populate(directory):
                                       maxFrequency=100, busyFrequency=17, lowBusyStreak=3)
         db.save(Snapshot(root, volume, end - 35, end, free=free * MIB, capacity=capacity,
                          folders={key: [size * MIB, size * MIB, 1] for key, size in sizes.items()},
-                         free_min=free * MIB, free_max=free * MIB), stats=stats)
+                         free_min=(free - (3593 if end == at else 0)) * MIB, free_max=free * MIB), stats=stats)
 
     # Снижение до самого первого полного снимка. Карта для него недоступна.
     db.sample(root, volume, at - 86460, 76000 * MIB)

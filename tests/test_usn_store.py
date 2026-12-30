@@ -68,6 +68,20 @@ class CheckpointTests(unittest.TestCase):
         with self.assertRaises(usn.InvalidJournal):
             disk._decode(data, self.identity, self.at, 128, running)
 
+    def test_old_checkpoint_survives_six_hours_without_extending_expiry(self):
+        self.add(1, "folder")
+        self.run.full_wall -= 12 * 3600
+        data = self.encode()
+        restored = self.decode(data)
+        self.assertAlmostEqual(restored.full_wall, self.run.full_wall)
+        self.assertEqual(restored.verified_age, 0)
+        self.assertGreaterEqual(time.monotonic() - restored.full_at, usn.VERIFY_AFTER)
+        with patch.object(disk.time, "time", return_value=self.run.full_wall + usn.MAX_AGE):
+            with self.assertRaises(usn.InvalidJournal):
+                self.decode(data)
+            with self.assertRaises(usn.InvalidJournal):
+                self.encode()
+
     def test_damaged_and_inconsistent_index_never_used(self):
         self.add(1, "test")
         data = self.encode()
@@ -184,6 +198,39 @@ class WindowsCheckpointTests(unittest.TestCase):
         disk.save(self.store, self.root, self.run, self.at, cancelled)
         self.assertEqual(self.path.read_bytes(), original)
         self.assertFalse(list(self.store.directory.glob("usn-*.tmp")))
+
+    def test_pressure_after_restore_keeps_checkpoint_reusable(self):
+        self.save()
+        original = self.path.read_bytes()
+        cache = usn.Cache()
+        with (patch.object(cache, "begin", side_effect=scanning.MemoryPressure()),
+              patch.object(usn.io, "drive_type", return_value=3),
+              self.assertRaises(scanning.MemoryPressure)):
+            self.store.capture(self.root, stop=object(), cache=cache)
+        self.assertIsNotNone(cache.last)
+        cache.release_saved()
+        self.assertIsNone(cache.last)
+        self.assertTrue(cache.restore_pending)
+        self.assertEqual(self.path.read_bytes(), original)
+        self.assertIsNotNone(self.restore())
+
+    def test_old_encrypted_cache_requires_verification_after_restart(self):
+        self.run.full_wall -= 12 * 3600
+        self.run.verified_age = 11 * 3600
+        self.save()
+        cache = usn.Cache()
+        cache.last = self.restore()
+        with patch.object(usn, "Journal") as factory, patch.object(usn.io, "drive_type", return_value=3):
+            journal = factory.return_value.__enter__.return_value
+            journal.query.return_value = usn.Cursor(41, 110, 230)
+            run = cache.begin(self.root, self.info, running)
+            self.assertTrue(run.verify)
+            self.assertEqual(run.full_wall, self.run.full_wall)
+            self.assertIn(98, run.dirty)
+            journal.query.return_value = usn.Cursor(41, 201, 230)
+            full = cache.begin(self.root, self.info, running)
+            self.assertFalse(full.verify)
+            self.assertIsNone(full.source)
 
     def test_real_cache_begin_validates_continuity_after_restore(self):
         self.save()

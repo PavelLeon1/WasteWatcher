@@ -5,12 +5,13 @@ from dataclasses import dataclass
 import logging
 import os
 from pathlib import Path
+import stat
 import struct
 import sys
 import time
 import zlib
 
-from . import platform_io as io
+from . import accounting, platform_io as io
 
 LOG = logging.getLogger("wastewatcher")
 QUERY = 0x900F4
@@ -18,7 +19,11 @@ READ_UNPRIVILEGED = 0x903AB
 CLOSE = 0x80000000
 MAX_RANGE = 64 * 1024**2
 MAX_IDS = 250_000
-MAX_AGE = 6 * 3600
+VERIFY_AFTER = 6 * 3600
+MAX_AGE = 24 * 3600
+# После первых шести часов допускаем только небольшую дельту от последнего снимка.
+EXTENDED_RANGE = 8 * 1024**2
+EXTENDED_IDS = 25_000
 CACHE_LIMIT = 96 * 1024**2
 REQUEST = struct.Struct("<qIIQQQHH4x")
 HEADER = struct.Struct("<Qqqq")
@@ -42,6 +47,10 @@ if os.name == "nt":
 
 class InvalidJournal(Exception):
     pass
+
+
+class RecheckDirectory(Exception):
+    """После сверки нужно проверить путь заново перед обычным перечислением."""
 
 
 @dataclass(frozen=True)
@@ -164,14 +173,54 @@ def entries(data):
             yield name, 0, None
 
 
-def touches(data, dirty):
+def touches(data, dirty, *, verify=False):
+    """При сверке сразу отправляем папки с известными жёсткими ссылками на обычный обход."""
     pos = 0
     while pos < len(data):
         length, file_id = ENTRY.unpack_from(data, pos)
         if file_id in dirty:
             return True
-        pos += ENTRY.size + length + (FILE.size if file_id else 0)
+        pos += ENTRY.size + length
+        if file_id:
+            if verify and FILE.unpack_from(data, pos)[2] != 1:
+                return True
+            pos += FILE.size
     return False
+
+
+def _matches_entry(entry, file_id, values):
+    flags = entry.attrs
+    if flags & (io.INDIRECT_FLAGS | io.RECALL_ON_OPEN):
+        return False
+    if not file_id:
+        return bool(flags & stat.FILE_ATTRIBUTE_DIRECTORY)
+    if flags & (stat.FILE_ATTRIBUTE_DIRECTORY | stat.FILE_ATTRIBUTE_SPARSE_FILE |
+                stat.FILE_ATTRIBUTE_COMPRESSED):
+        return False
+    logical, allocated, links, modified = values
+    # FILE_ID_BOTH_DIR_INFO не сообщает число ссылок. Для общих файлов
+    # нужен обычный замер по дескриптору и повторная дедупликация.
+    written = (entry.times[2] - 116444736000000000) / 10_000_000
+    return (links == 1 and entry.file_id == file_id and entry.length == logical
+            and entry.allocated == allocated and abs(written - modified) <= 0.000001)
+
+
+def _verify_directory(directory, info, data, buf, checkpoint):
+    """Проверяем все записи по порядку, без второй копии списка или чтения содержимого."""
+    cached = entries(data)
+    try:
+        with accounting.directory_handle(directory, info) as handle:
+            while io.extended(handle, 10, buf, len(buf)):
+                for name, entry in accounting.directory_records(buf):
+                    if name in (".", ".."):
+                        continue
+                    checkpoint()
+                    item = next(cached, None)
+                    if item is None or name != item[0] or not _matches_entry(entry, item[1], item[2]):
+                        return False
+            return ct.get_last_error() == 18 and next(cached, None) is None
+    except (OSError, ValueError):
+        return False
 
 
 class PackedRows:
@@ -271,19 +320,35 @@ class Cache:
                 cursor = journal.query()
                 previous = self.last
                 now = time.monotonic()
-                if previous and (previous.identity != identity or not cursor.covers(previous.cursor)
-                                 or now - previous.full_at >= MAX_AGE):
-                    LOG.info("usn full reason=identity_gap_or_age")
+                age = 0
+                reason = None
+                if previous:
+                    wall_age = time.time() - previous.full_wall
+                    age = max(now - previous.full_at, wall_age)
+                    if previous.identity != identity or not cursor.covers(previous.cursor):
+                        reason = "identity_or_gap"
+                    elif wall_age < 0 or now < previous.full_at or age >= MAX_AGE:
+                        reason = "age"
+                    elif age >= VERIFY_AFTER and cursor.end - previous.cursor.end > EXTENDED_RANGE:
+                        reason = "extended_range"
+                if reason:
+                    LOG.info("usn full reason=%s age_s=%.0f", reason, age)
                     previous = None
-                run = Pass(identity, cursor, previous, now, self.limit)
+                run = Pass(identity, cursor, previous, now, self.limit, age=age)
                 # При первом обходе находим файлы с незавершёнными сериями записи.
                 start = previous.cursor.end if previous else cursor.first
                 journal.read(cursor, start, run.opened, run.dirty if previous else None, cancelled)
+                if previous and age >= VERIFY_AFTER and len(run.dirty) > EXTENDED_IDS:
+                    LOG.info("usn full reason=extended_ids changed=%d", len(run.dirty))
+                    previous = None
+                    run = Pass(identity, cursor, None, now, self.limit)
+                    start = cursor.first
+                    journal.read(cursor, start, run.opened, None, cancelled)
                 if not journal.query().covers(cursor):
                     raise InvalidJournal("rotated")
-                LOG.info("usn mode=%s span=%d changed=%d open=%d read_s=%.3f",
+                LOG.info("usn mode=%s span=%d changed=%d open=%d read_s=%.3f age_s=%.0f verify=%d",
                          "incremental" if previous else "full", cursor.end-start, len(run.dirty),
-                         len(run.opened), time.monotonic()-now)
+                         len(run.opened), time.monotonic()-now, age if previous else 0, run.verify)
                 return run
         except (OSError, InvalidJournal) as exc:
             failure(exc)
@@ -297,10 +362,19 @@ def failure(exc):
 
 
 class Pass:
-    def __init__(self, identity, cursor, previous, now, limit):
+    def __init__(self, identity, cursor, previous, now, limit, *, age=0):
         self.identity, self.cursor = identity, cursor
         self.full_at = previous.full_at if previous else now
         self.full_wall = previous.full_wall if previous else time.time()
+        # После чтения с диска предыдущая сверка не предполагается. Повторяем
+        # её для старой базы, даже если процесс был перезапущен совсем недавно.
+        self.verified_age = previous.verified_age if previous else 0
+        self.verify = previous is not None and age - self.verified_age >= VERIFY_AFTER
+        if self.verify:
+            self.verified_age = age
+        self.checked = self.rechecked = 0
+        self.verification_seconds = 0.0
+        self.buffer = ct.create_string_buffer(65536) if self.verify else None
         self.opened = previous.opened.copy() if previous else set()
         self.dirty = self.opened.copy()
         self.source = previous.rows if previous else None
@@ -308,13 +382,23 @@ class Pass:
         self.limit = limit
         self.used = self.reused = self.reused_files = 0
 
-    def lookup(self, info):
+    def lookup(self, info, directory=None, checkpoint=None):
         key = info.st_ino
         if self.source is None or key in self.dirty:
             return None
         row = self.source.get(key)
-        if row is None or row[0] != info.st_mtime_ns or touches(row[1], self.dirty):
+        if row is None or row[0] != info.st_mtime_ns or touches(row[1], self.dirty, verify=self.verify):
             return None
+        if self.verify:
+            if directory is None or checkpoint is None:
+                return None
+            self.checked += 1
+            started = time.perf_counter()
+            matches = _verify_directory(directory, info, row[1], self.buffer, checkpoint)
+            self.verification_seconds += time.perf_counter() - started
+            if not matches:
+                self.rechecked += 1
+                raise RecheckDirectory()
         self.reused += 1
         self.store(info, row[1])
         return row[1]
@@ -330,8 +414,12 @@ class Pass:
 
     def finish(self, root):
         self.source = None
+        self.buffer = None
         self.dirty.clear()
         self.rows.seal()
+        if self.verify:
+            LOG.info("usn verification checked_dirs=%d remeasured_dirs=%d elapsed_s=%.3f",
+                     self.checked, self.rechecked, self.verification_seconds)
         LOG.info("usn reused_dirs=%d reused_files=%d cached_dirs=%d budget_used=%d packed_bytes=%d",
                  self.reused, self.reused_files, len(self.rows), self.used, self.rows.storage_bytes())
         try:

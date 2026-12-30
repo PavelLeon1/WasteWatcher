@@ -20,6 +20,7 @@ class AccountingTests(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory(dir=PROJECT / "tmp")
         self.addCleanup(tmp.cleanup)
         self.base = Path(tmp.name)
+        self.root = Path(self.base.anchor)
         self.snap = Snapshot(self.base.anchor, "1234", 1, 2, free=200, capacity=1000,
                              folders={".": [500, 500, 1]}, extra_allocations={"X": 150})
 
@@ -55,6 +56,8 @@ class AccountingTests(unittest.TestCase):
         actual = acc.directory_allocations(chain, info, {target.name: length, "folder": 0})
         self.assertEqual(actual, {target.name: (file_id, size)})
         self.assertFalse(acc.directory_allocations(chain, info, {target.name: length+1}))
+        self.assertEqual(acc.directory_allocations(chain, info, {target.name: file_id}, by_id=True), actual)
+        self.assertFalse(acc.directory_allocations(chain, info, {target.name: file_id+1}, by_id=True))
 
     def test_deduplicate_all_ids_and_discard_conflicts(self):
         records = {}
@@ -64,6 +67,26 @@ class AccountingTests(unittest.TestCase):
             acc.add_denied(records, ".", None, None, {})
         self.assertEqual(acc.unique_allocations(records, iter([(2, 20)]), {3: []}),
                          {"Прочие закрытые файлы": 10})
+
+    def test_refresh_only_root_system_files_and_preserve_deduplication(self):
+        found = {"PAGEFILE.sys": (1, 7945), "swapfile.sys": (2, 16), "other": (3, 10)}
+        records = {1: ("Файл подкачки", 7945), 2: ("Файл swapfile.sys", 16), 3: ("other", 10)}
+        updated = {"PAGEFILE.sys": (1, 4352), "swapfile.sys": (2, 16)}
+        with patch.object(acc, "directory_allocations", return_value=updated) as read:
+            self.assertTrue(acc.refresh_system_files(records, self.root, None, found))
+            read.assert_called_once_with((self.root,), None, {"PAGEFILE.sys": 1, "swapfile.sys": 2}, by_id=True)
+        self.assertEqual(records[1], ("Файл подкачки", 4352))
+        self.assertEqual(acc.unique_allocations(records, [(2, 16)], {}), {"Файл подкачки": 4352, "other": 10})
+
+    def test_refresh_drops_stale_size_after_failure_replacement_or_conflict(self):
+        for result in [{}, {"pagefile.sys": (2, 2)}, PermissionError(), ValueError()]:
+            records = {1: ("Файл подкачки", 5)}
+            with patch.object(acc, "directory_allocations", side_effect=[result]):
+                self.assertFalse(acc.refresh_system_files(records, self.root, None, {"pagefile.sys": (1, 5)}))
+                self.assertEqual(acc.unique_allocations(records, [], {}), {})
+        found = {"pagefile.sys": (1, 5)}
+        with patch.object(acc, "directory_allocations", return_value=found):
+            self.assertFalse(acc.refresh_system_files({1: None}, self.root, None, found))
 
     @unittest.skipUnless(os.name == "nt", "Windows package inventory")
     def test_only_direct_children_and_unavailable_inventory(self):

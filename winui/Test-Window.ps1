@@ -270,8 +270,13 @@ try {
     if ($ordered[0].Current.Name -notlike '13:00*№ 2') { throw 'Порядок снимков не изменился' }
     Invoke-Snapshot '13:00*№ 2'
     $null = Wait-WindowElement Accounted '*163,1 ГиБ*'
+    $null = Wait-WindowElement BalanceWarning '*3,5 ГиБ*остаток скрыты*'
+    if (Get-WindowElements | Where-Object { $_.Current.AutomationId -in 'Share','Remaining' }) {
+        throw 'Для нестабильного снимка остался процент или остаток'
+    }
     Invoke-WindowButton Refresh
     $null = Wait-WindowElement Accounted '*164,7 ГиБ*'
+    $null = Wait-WindowElement Share '*%*'
     Invoke-WindowButton Picker
     Select-OldestSnapshot
     $null = Wait-WindowElement Picker '*Снимок № 1 *'

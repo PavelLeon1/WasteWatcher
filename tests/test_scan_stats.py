@@ -101,6 +101,19 @@ class ScanStatsTests(unittest.TestCase):
         self.assertIsNone(result["resources"]["minFrequency"])
         self.assertEqual(self.store.load(1).folders, snap.folders)
 
+    def test_interrupt_before_packing_preserves_previous_history(self):
+        self.store.capture(self.root)
+        before = self.store.load(1)
+        with (patch.object(resources, "memory_sample", return_value=(1500*MIB, 8000*MIB)) as read,
+              self.assertRaises(scanning.MemoryPressure)):
+            def critical(snap, cancelled):
+                read.return_value = (12*MIB, 8000*MIB)
+            self.store.capture(self.root, diagnostic=critical)
+        self.assertEqual(self.store.load(1), before)
+        with self.store.connection() as db:
+            for table in ("snaps", "scan_stats", "samples"):
+                self.assertEqual(db.execute("SELECT COUNT(*) FROM " + table).fetchone(), (1,))
+
     def test_only_same_volume_scope_power_speed_and_worker(self):
         self.add()
         self.add(root=self.root / "other")

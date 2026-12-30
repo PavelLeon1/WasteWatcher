@@ -166,6 +166,11 @@ internal static class PythonBridge
                 throw new ObserverBusyException();
             }
 
+            if (process.ExitCode == 6)
+            {
+                throw new LowMemoryException();
+            }
+
             if (process.ExitCode != 0)
             {
                 throw new InvalidDataException();
@@ -198,5 +203,9 @@ internal static class PythonBridge
 }
 
 internal sealed class ObserverBusyException : Exception
+{
+}
+
+internal sealed class LowMemoryException : Exception
 {
 }

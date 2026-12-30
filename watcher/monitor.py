@@ -15,7 +15,7 @@ from .drops import DROP, Drop, DropWindow
 from .history import Busy, INTERVALS, PROJECT, exclusive, prepare, setup_log
 from .platform_io import ChangeSignal, background_priority, checked_directory, monitor_stop, space
 from .recovery import error_code, log_failure, retry, storage_full
-from .scanning import BackgroundPace, Cancelled
+from .scanning import BackgroundPace, Cancelled, MemoryPressure
 from .storage import history_location, open_location, remembered, settings_dir
 
 LOG = logging.getLogger("wastewatcher")
@@ -23,6 +23,7 @@ POLL_SECONDS = 60
 FULL_INTERVAL = 3600
 MIN_SCAN_INTERVAL = 300
 LOGIN_DELAY = 120
+MEMORY_WAIT = "обход отложен до восстановления доступной памяти"
 
 
 def due(now, last, baseline, free, changed, interval=None):
@@ -198,10 +199,18 @@ class _Target:
             self.queued = now
             note(self, "в очереди")
 
-    def complete(self, job, now, note):
+    def complete(self, job, now, note, memory_gate):
         try:
             self.baseline = job.result().free
             self.last = now
+        except MemoryPressure as exc:
+            # Future хранит исключение. Освобождаем стек с незавершённым снимком
+            # сразу, не дожидаясь очередного цикла сборки мусора.
+            exc.__traceback__ = None
+            self.cache.release_saved()
+            self.queued = now
+            memory_gate.defer(now)
+            note(self, MEMORY_WAIT)
         except (Busy, Cancelled) as exc:
             LOG.info("scan deferred: %s", type(exc).__name__)
             note(self, "замер отложен")
@@ -275,6 +284,7 @@ def _monitor(history, path, stop, login):
         primary = _Target(root, scan_after=earliest)
         targets = {root: primary}
         job = active = cancel = None
+        memory_gate = resources.MemoryGate()
         paused = False
         next_heartbeat = 0
         try:
@@ -311,7 +321,7 @@ def _monitor(history, path, stop, login):
                         LOG.info("drive added drive=%s", path.drive)
                 if job and job.done():
                     if not cancel.removed:
-                        active.complete(job, now, note)
+                        active.complete(job, now, note, memory_gate)
                     job = active = cancel = None
                 configured = state[5] if state[5] in INTERVALS else FULL_INTERVAL
                 if interval != configured:
@@ -327,7 +337,8 @@ def _monitor(history, path, stop, login):
                         target.poll(history, now, interval, target is active, store, note)
                     # Все диски опрашиваются независимо, но только один снимок занимает память.
                     waiting = [t for t in targets.values() if t.queued is not None]
-                    if job is None and waiting:
+                    blocked = memory_gate.blocked
+                    if job is None and waiting and memory_gate.ready(now):
                         active = min(waiting, key=lambda t: t.queued)
                         LOG.info("scan scheduled drive=%s wait_s=%.1f", active.root.drive, now - active.queued)
                         active.pending = active.queued = None
@@ -337,6 +348,9 @@ def _monitor(history, path, stop, login):
                         active.cache.limit = usn.CACHE_LIMIT // len(targets)
                         job = worker.submit(background_capture, history, active.root, cancel, active.expected,
                                             active.cache, state[7])
+                    elif memory_gate.blocked and not blocked:
+                        for target in waiting:
+                            note(target, MEMORY_WAIT)
                 if now >= next_heartbeat:
                     # Активный кэш принадлежит рабочему потоку до завершения задания.
                     memory = resources.memory_sample()

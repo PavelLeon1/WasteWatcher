@@ -2,7 +2,7 @@
 from collections import Counter
 from pathlib import Path, PureWindowsPath
 
-from . import views
+from . import accounting, views
 from .scanning import SHARED
 
 # Закрытые файлы и резерв тома учитываются отдельно от дерева папок.
@@ -78,7 +78,11 @@ class Breakdown:
             measured_before = sum(row[1] for row in before.folders.values())
             old = views.volume_extras(before, measured_before)
             new = views.volume_extras(after, measured_after)
+            unstable = views.balance_warning(before) or views.balance_warning(after)
             for label in EXTRAS.intersection(old, new):
+                # Скачок внутри обхода не доказывает постоянное изменение между снимками.
+                if unstable and label in accounting.SYSTEM_FILES.values():
+                    continue
                 delta = new[label] - old[label]
                 if delta:
                     groups[label] += delta

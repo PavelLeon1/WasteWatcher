@@ -117,7 +117,8 @@ public sealed partial class MainWindow
         bool valid = data.IsVolume && data.Capacity.HasValue && data.Free >= 0 &&
             data.Accounted >= 0 && used >= data.Accounted && used - data.Accounted == data.Remainder;
         RingScale.Visibility = Visibility.Collapsed;
-        RestPanel.Visibility = valid ? Visibility.Visible : Visibility.Collapsed;
+        bool consistent = valid && string.IsNullOrEmpty(parts.Warning);
+        RestPanel.Visibility = consistent ? Visibility.Visible : Visibility.Collapsed;
         BalanceUsed.Text = valid ? Size(used) : "";
         BalanceHeading.Text = valid ? $"Занято на диске {data.Area}" :
             data.IsVolume ? "Баланс диска недоступен" : $"Папка · {data.Area}";
@@ -126,9 +127,17 @@ public sealed partial class MainWindow
         BalanceWarning.Text = !data.IsVolume ? "Охват всего диска доступен только для снимка корня тома." :
             !valid ? LocalizeSizes(data.Summary) :
             parts.Excluded ? "Дополнительные размеры исключены из-за расхождения с балансом." : "";
+        if (valid && !consistent)
+        {
+            BalanceWarning.Text = $"{BalanceWarning.Text} {LocalizeSizes(parts.Warning)} Процент охвата и остаток скрыты.".Trim();
+        }
         BalanceWarning.Visibility = BalanceWarning.Text.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
         CoverageLink.Text = data.IsVolume ? "Баланс и точность" : "Точность замера папки";
-        if (valid && used > 0)
+        if (valid && !consistent)
+        {
+            CoverageLink.Text = "Охват требует уточнения";
+        }
+        if (consistent && used > 0)
         {
             DrawCoverage((double)data.Accounted / used);
             CoverageLink.Text = $"Учтено {Share.Text} занятого места";
@@ -159,12 +168,12 @@ public sealed partial class MainWindow
             Quality.Text += "\nРазмеры закрытых файлов взяты из каталогов и могут отставать от изменений.";
         }
 
-        if (valid && data.Remainder > 0)
+        if (consistent && data.Remainder > 0)
         {
             Quality.Text += "\nВ остаток могут входить недоступные файлы и неучтённые метаданные тома.";
         }
 
-        PresentWindows(parts.Windows, valid && !parts.Excluded);
+        PresentWindows(parts.Windows, consistent && !parts.Excluded);
     }
 
     private void PresentWindows(WindowsReport? report, bool valid)

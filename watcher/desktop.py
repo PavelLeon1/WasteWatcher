@@ -20,7 +20,7 @@ from .help_dialog import show_help
 from .monitor import set_startup, start_background, startup_commands, startup_value
 from .platform_io import checked_root, monitor_running, signal_monitor, volume_space
 from .recovery import log_failure
-from .scanning import Cancelled, LinkCoverage, subtree_sizes
+from .scanning import Cancelled, LinkCoverage, MemoryPressure, subtree_sizes
 from .views import (LAST_HOUR, LAST_TWO, YESTERDAY, bounds, chart_points, child_index, comparison_index,
                     comparison_note, file_differences, file_kind, folder_changes, history_usage_summary,
                     link_notice, observation_status, observation_summary, observer_fresh, signed, size,
@@ -800,6 +800,8 @@ class Window:
                     self.invalidate()
                     if notice and not self.closing:
                         messagebox.showinfo("Результат уточнения", notice, parent=self.win)
+                except MemoryPressure:
+                    self.status.configure(text="Недостаточно оперативной памяти. Повторите замер позже.")
                 except Cancelled:
                     self.status.configure(text="Замер отменён. Предыдущая история доступна.")
                 except Busy as exc:

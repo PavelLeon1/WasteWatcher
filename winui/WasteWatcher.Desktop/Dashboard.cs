@@ -56,7 +56,7 @@ internal sealed record Dashboard(
     int Gaps);
 
 internal sealed record CoverageData(long Measured, long WindowsApps, int Skipped, bool Excluded,
-    AllocationRow[] Extras, WindowsReport? Windows);
+    AllocationRow[] Extras, WindowsReport? Windows, string Warning = "");
 
 internal sealed record AllocationRow(string Name, long Bytes);
 

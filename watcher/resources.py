@@ -9,6 +9,8 @@ from . import platform_io as io
 
 LOG = logging.getLogger("wastewatcher")
 MIB = 1024 ** 2
+CRITICAL = 256 * MIB
+RESUME = 512 * MIB
 
 if os.name == "nt":
     from ctypes import wintypes as wt
@@ -36,6 +38,39 @@ def memory_sample():
 
 def low_threshold(total):
     return min(1024 * MIB, max(512 * MIB, total // 10))
+
+
+def critical(memory):
+    return memory is not None and memory[0] <= CRITICAL
+
+
+class MemoryGate:
+    """Общая очередь дисков. Пока мало памяти, продолжаются опросы свободного места."""
+    def __init__(self):
+        self.blocked = False
+        self.good = 0
+        self.next_check = 0
+
+    def defer(self, now):
+        if not self.blocked:
+            LOG.info("scan deferred reason=critical_memory")
+        self.blocked = True
+        self.good = 0
+        self.next_check = now + 3
+
+    def ready(self, now):
+        if self.blocked and now < self.next_check:
+            return False
+        memory = memory_sample()
+        if critical(memory):
+            self.defer(now)
+        elif self.blocked:
+            self.next_check = now + 3
+            self.good = self.good + 1 if memory and memory[0] >= RESUME else 0
+            if self.good >= 3:
+                self.blocked = False
+                LOG.info("scan resumed reason=memory_recovered")
+        return not self.blocked
 
 
 @cache
@@ -99,6 +134,7 @@ class Resources:
     def __init__(self):
         self.frequency = Frequency()
         self.low = False
+        self.critical = False
         self.recovered = self.limited = 0
         self.minimum = self.min_frequency = self.max_frequency = self.busy_frequency = None
         self.streak = self.longest = 0
@@ -117,6 +153,7 @@ class Resources:
                      self.busy_frequency, self.longest)
 
     def check_memory(self, memory):
+        self.critical = critical(memory)
         if memory is None:
             self.recovered = 0
         else:

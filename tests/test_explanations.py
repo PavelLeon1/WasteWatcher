@@ -76,6 +76,18 @@ class ExplanationTests(unittest.TestCase):
         self.assertEqual(detail["groups"][0]["name"], "Временные файлы")
         self.assertIsNone(self.pair({}, {}, capacity=None)["capacityDelta"])
 
+    def test_temporary_pagefile_spike_is_not_attributed_to_either_period(self):
+        ordinary = Snapshot(PROJECT.anchor, "1", 1, capacity=20000*MIB, free=8000*MIB,
+                            extra_allocations={"Файл подкачки": 4352*MIB})
+        spike = Snapshot(PROJECT.anchor, "1", 2, capacity=20000*MIB, free=8000*MIB,
+                         free_min=4407*MIB, free_max=8000*MIB,
+                         extra_allocations={"Файл подкачки": 7945*MIB})
+        for before, after in ((ordinary, spike), (spike, ordinary)):
+            detail = winui_bridge._movements(before, after, 0)["breakdown"]
+            self.assertFalse(detail["groups"])
+            self.assertEqual(detail["outside"], 0)
+            self.assertFalse(detail["estimates"])
+
     def test_recovery_is_capped_and_never_inferred_across_gap(self):
         def timeline(end, free):
             return winui_bridge._timeline([(0, 900 * MIB), (60, 200 * MIB), (end, free * MIB)], [])["losses"][0]

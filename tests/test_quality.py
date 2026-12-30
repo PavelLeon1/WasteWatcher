@@ -5,7 +5,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from watcher import scanning
+from watcher import accounting, scanning, views
 from watcher.history import History, PROJECT
 from watcher.scanning import MIB, Snapshot
 from watcher.views import snapshot_notice, volume_breakdown
@@ -49,6 +49,17 @@ class CoverageTest(unittest.TestCase):
         self.assertEqual((stored.free_min, stored.free_max), (100*MIB, 910*MIB))
         self.assertIn("810.0 МиБ", snapshot_notice(None, stored))
         self.assertEqual(stored.free, snap.free)
+
+    def test_unstable_balance_does_not_claim_precise_share(self):
+        snap = Snapshot(self.root.anchor, "disk", 1, capacity=9000*MIB, free=4000*MIB,
+                        free_min=4000*MIB - 512*MIB, free_max=4000*MIB)
+        self.assertNotIn("%", volume_breakdown(snap, MIB)[1])
+        self.assertIn("512.0 МиБ", views.balance_warning(snap))
+        snap.free_min += 1
+        self.assertIn("%", volume_breakdown(snap, MIB)[1])
+        snap.holes["."] = {"files:" + accounting.UNVERIFIED: 1}
+        self.assertNotIn("%", volume_breakdown(snap, MIB)[1])
+        self.assertIn(accounting.UNVERIFIED, snapshot_notice(snap, None))
 
     def test_root_replaced_on_same_device_aborts_without_publication(self):
         original = self.root.lstat()

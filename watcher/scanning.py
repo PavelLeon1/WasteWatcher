@@ -44,6 +44,17 @@ class Cancelled(Exception):
     pass
 
 
+class MemoryPressure(Cancelled):
+    """Неполный обход нельзя публиковать или продолжать после долгой паузы."""
+
+
+def require_memory(stage):
+    sample = resources.memory_sample()
+    if resources.critical(sample):
+        LOG.info("scan interrupted stage=%s available_mib=%d", stage, sample[0] // MIB)
+        raise MemoryPressure()
+
+
 def _cpu_budget(previous, current, cores):
     """Доля одного логического ядра. При неполных данных сохраняем исходный темп."""
     if previous is None or current is None:
@@ -83,6 +94,9 @@ class BackgroundPace:
     def observe(self):
         self.resources = resources.Resources()
         with self.resources.observe():
+            if self.resources.critical:
+                LOG.info("scan interrupted stage=start available_mib=%d", self.resources.minimum)
+                raise MemoryPressure()
             if self.resources.low:
                 self.budget = 0.20
             yield
@@ -120,6 +134,9 @@ class BackgroundPace:
             self.budget = _cpu_budget(previous, sample, self.cores)
         if self.resources is not None:
             self.resources.sample(load)
+            if self.resources.critical:
+                LOG.info("scan interrupted stage=walk available_mib=%d", self.resources.minimum)
+                raise MemoryPressure()
             if self.resources.low:
                 self.budget = min(self.budget, 0.20)
 
@@ -241,6 +258,7 @@ def scan(root, private_dir, cancelled=lambda: False, progress=lambda files, fold
     seen_links = {}
     whole_drive = os.name == "nt" and root == Path(root.anchor)
     closed_files = {}
+    root_files = {}
     package_folders = set()
     extra_s = 0.0
     singles = bytearray()
@@ -248,7 +266,8 @@ def scan(root, private_dir, cancelled=lambda: False, progress=lambda files, fold
     biggest, candidates, recent = [], [], []
     deadline = time.monotonic()
     log_deadline = deadline + 30
-    space_deadline = deadline + 60
+    space_interval = 5 if whole_drive else 60
+    space_deadline = deadline + space_interval
 
     def issue(key, scope, reason):
         nonlocal buffer
@@ -267,15 +286,40 @@ def scan(root, private_dir, cancelled=lambda: False, progress=lambda files, fold
             return str(exc)
         return f"ошибка ОС ({getattr(exc, 'winerror', None) or exc.errno or '?'})"
 
+    def verification_checkpoint():
+        if pace:
+            pace.checkpoint()
+        if cancelled():
+            raise Cancelled()
+
+    def checked_info():
+        nonlocal checked_parts, validation_s
+        stage = time.perf_counter()
+        try:
+            info = check_directory_chain(chain, volume_scan=whole_drive)
+            checked_parts += len(chain)
+            if info.st_dev == volume:
+                return info
+            issue(key, "tree", "другой том")
+        except ExcludedDirectory as exc:
+            issue(key, "tree", exc.reason)
+        except ValueError:
+            issue(key, "tree", "путь изменился во время обхода")
+        finally:
+            validation_s += time.perf_counter() - stage
+        return None
+
     def report():
         nonlocal deadline, log_deadline, space_deadline, low, high
         now = time.monotonic()
         if now < deadline:
             return
+        if not isinstance(pace, BackgroundPace):
+            require_memory("walk")
         progress(count, len(snap.folders))
         deadline = now + 0.4
         if now >= space_deadline:
-            space_deadline = now + 60
+            space_deadline = now + space_interval
             try:
                 free = space(root)
             except OSError as exc:
@@ -332,23 +376,17 @@ def scan(root, private_dir, cancelled=lambda: False, progress=lambda files, fold
         try:
             # Revalidate ancestors too. A queued directory may have been
             # replaced by a junction since it was first enumerated.
-            try:
-                stage = time.perf_counter()
-                directory_info = check_directory_chain(chain, volume_scan=whole_drive)
-                checked_parts += len(chain)
-            except ExcludedDirectory as exc:
-                issue(key, "tree", exc.reason)
-                continue
-            except ValueError:
-                issue(key, "tree", "путь изменился во время обхода")
-                continue
-            finally:
-                validation_s += time.perf_counter() - stage
-            if directory_info.st_dev != volume:
-                issue(key, "tree", "другой том")
+            directory_info = checked_info()
+            if directory_info is None:
                 continue
             if journal and key != "." and not check_private and directory_info.st_ino:
-                cached = journal.lookup(directory_info)
+                try:
+                    cached = journal.lookup(directory_info, directory, verification_checkpoint)
+                except usn.RecheckDirectory:
+                    directory_info = checked_info()
+                    if directory_info is None:
+                        continue
+                    cached = None
                 if cached is not None:
                     for name, file_id, values in usn.entries(cached):
                         if pace:
@@ -369,6 +407,7 @@ def scan(root, private_dir, cancelled=lambda: False, progress=lambda files, fold
                 listing = os.scandir(directory)
             except PermissionError:
                 if whole_drive and key.casefold() == APP_ROOT:
+                    require_memory("packages")
                     packages = accounting.package_paths(directory)
                     for package in packages:
                         if package != private_dir:
@@ -443,14 +482,22 @@ def scan(root, private_dir, cancelled=lambda: False, progress=lambda files, fold
             issue(key, "tree", failure(exc))
         if denied:
             stage = time.perf_counter()
-            accounting.add_denied(closed_files, key, chain, directory_info, denied)
+            found = accounting.add_denied(closed_files, key, chain, directory_info, denied)
+            if key == ".":
+                root_files = found
             extra_s += time.perf_counter() - stage
     if cancelled():
         raise Cancelled()
+    require_memory("finalize")
     _, final_info = checked_directory(root)
     if (final_info.st_dev, final_info.st_ino) != (volume, root_info.st_ino):
         LOG.warning("scan discarded reason=root_identity_changed")
         raise OSError("Во время сканирования сменился том или корневая папка")
+    if root_files:
+        stage = time.perf_counter()
+        if not accounting.refresh_system_files(closed_files, root, final_info, root_files):
+            issue(".", "files", accounting.UNVERIFIED)
+        extra_s += time.perf_counter() - stage
     balance = accounting.disk_balance(root) if whole_drive else None
     if balance:
         snap.capacity, snap.free, reserved = balance

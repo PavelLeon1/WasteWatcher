@@ -1,13 +1,59 @@
 import os
 import threading
 import unittest
-from unittest.mock import patch
+from concurrent.futures import Future
+from pathlib import Path
+from unittest.mock import Mock, patch
 
-from watcher import resources, scanning, usn
+from watcher import monitor, resources, scanning, usn
 from watcher.resources import MIB
 
 
 class ResourceTests(unittest.TestCase):
+    def test_critical_at_start_and_during_walk(self):
+        for value in (0, 12, 256):
+            low = value*MIB, 8000*MIB
+            with (patch.object(resources.Frequency, "open"),
+                  patch.object(resources, "memory_sample", return_value=low)):
+                pace = scanning.BackgroundPace(threading.Event(), "auto")
+                with self.assertRaises(scanning.MemoryPressure), pace.observe():
+                    self.fail("Started while critically low")
+            with (patch.object(resources.Frequency, "open"),
+                  patch.object(resources, "memory_sample", side_effect=[(1500*MIB, 8000*MIB), low])):
+                pace = scanning.BackgroundPace(threading.Event(), "auto")
+                with pace.observe(), self.assertRaises(scanning.MemoryPressure):
+                    pace._update_budget((0, 0, True))
+
+    def test_deferred_scan_releases_cache_and_requires_stable_recovery(self):
+        target = monitor._Target(Path("C:/"))
+        target.cache.last = object()
+        target.cache.checkpointed = True
+        job = Future()
+        job.set_exception(scanning.MemoryPressure())
+        gate = resources.MemoryGate()
+        note = Mock()
+        target.complete(job, 0, note, gate)
+        note.assert_called_once_with(target, monitor.MEMORY_WAIT)
+        self.assertEqual(target.queued, 0)
+        self.assertIsNone(target.cache.last)
+        self.assertTrue(target.cache.restore_pending)
+        values = [512, None, 512, 511, 512, 512, 512]
+        with patch.object(resources, "memory_sample", side_effect=[
+                (x*MIB, 8000*MIB) if x else None for x in values]) as read:
+            for now in range(21):
+                self.assertFalse(gate.ready(now))
+            self.assertTrue(gate.ready(21))
+            self.assertEqual(read.call_count, 7)
+
+    def test_low_memory_before_scheduling(self):
+        gate = resources.MemoryGate()
+        with patch.object(resources, "memory_sample", return_value=(256*MIB, 8000*MIB)):
+            self.assertFalse(gate.ready(0))
+            self.assertFalse(gate.ready(60))
+        with patch.object(resources, "memory_sample", return_value=None):
+            self.assertFalse(gate.ready(63))
+            self.assertTrue(resources.MemoryGate().ready(63))
+
     def test_threshold_bounds_and_recovery(self):
         for total, threshold in ((2048, 512), (8000, 800), (32768, 1024)):
             self.assertEqual(resources.low_threshold(total * MIB), threshold * MIB)
@@ -29,7 +75,7 @@ class ResourceTests(unittest.TestCase):
                     self.assertEqual(pace.budget, {"auto": 1, "adaptive": .75, "quiet": .25}[mode])
 
     def test_memory_recovery_does_not_override_busy_cpu(self):
-        with (patch.object(resources, "memory_sample", side_effect=[(0, 8000*MIB)] + [(1400*MIB, 8000*MIB)]*5),
+        with (patch.object(resources, "memory_sample", side_effect=[(377*MIB, 8000*MIB)] + [(1400*MIB, 8000*MIB)]*5),
               patch.object(resources.Frequency, "open"),
               patch.object(scanning, "load_sample", return_value=(0, 0, True))):
             pace = scanning.BackgroundPace(threading.Event(), "auto")
@@ -37,7 +83,7 @@ class ResourceTests(unittest.TestCase):
                 for i in range(1, 6):
                     pace._update_budget((5*i, 100*i, True))
                 self.assertFalse(pace.resources.low)
-                self.assertEqual(pace.resources.minimum, 0)
+                self.assertEqual(pace.resources.minimum, 377)
                 self.assertTrue(pace.overloaded)
                 self.assertEqual(pace.budget, .2)
 

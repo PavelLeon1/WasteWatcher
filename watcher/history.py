@@ -12,11 +12,11 @@ import zlib
 from dataclasses import dataclass
 from pathlib import Path
 
-from . import usn, usn_store
+from . import resources, usn, usn_store
 from .platform_io import checked_directory, checked_root, indirect, signal_monitor
 from .recovery import StorageOffline, error_code, offline, retry, sqlite_reopen, storage_full, transient
 from .retention import HOUR, LIFETIME, Record, prune_ids
-from .scanning import MIB, BackgroundPace, Cancelled, Snapshot, scan
+from .scanning import MIB, BackgroundPace, Cancelled, Snapshot, require_memory, scan
 
 PROJECT = Path(sys.executable).parent if getattr(sys, "frozen", False) else Path(__file__).resolve().parents[1]
 DATA = PROJECT / ".wastewatcher"
@@ -485,6 +485,7 @@ class History:
 
     def capture(self, root, cancelled=lambda: False, progress=lambda files, folders: None, *,
                 pace=None, stop=None, diagnostic=None, expected_volume=None, cache=None):
+        require_memory("start")
         observe = pace.observe() if isinstance(pace, BackgroundPace) else contextlib.nullcontext()
         with exclusive(self.directory / "scan.lock"), observe:
             if expected_volume and str(checked_root(root).stat().st_dev) != expected_volume:
@@ -495,13 +496,30 @@ class History:
             run = None
             persistent = False
             if cache is not None:
+                # Декодирование кэша и чтение USN тоже могут занять несколько секунд.
+                next_check = time.monotonic() + 0.5
+
+                def check_preparation():
+                    nonlocal next_check
+                    if cancelled():
+                        return True
+                    now = time.monotonic()
+                    if now >= next_check:
+                        require_memory("cache")
+                        next_check = now + 0.5
+                    return False
+
                 root, info = checked_directory(root)
                 persistent = (stop is not None and os.name == "nt" and root == Path(root.anchor)
                               and usn.io.drive_type(str(root)) == 3)
                 if persistent and cache.restore_pending and cache.last is None:
+                    require_memory("restore")
+                    cache.last = usn_store.restore(self, root, info, cache.limit, check_preparation)
+                    cache.checkpointed = cache.last is not None
                     cache.restore_pending = False
-                    cache.last = usn_store.restore(self, root, info, cache.limit, cancelled)
-                run = cache.begin(root, info, cancelled)
+                require_memory("journal")
+                run = cache.begin(root, info, check_preparation)
+                require_memory("walk")
             try:
                 result = scan(root, self.directory, cancelled, progress, pace, journal=run, counters=stats)
                 if run and not run.finish(root):
@@ -527,12 +545,18 @@ class History:
                 diagnostic(result, cancelled)
             if cancelled():
                 raise Cancelled()
+            require_memory("pack")
             self.save(result, stop=stop, stats=stats)
             if cache is not None:
                 cache.last = run
                 cache.checkpointed = False
                 if persistent and run is not None and not cancelled():
-                    cache.checkpointed = usn_store.save(self, root, run, result.finished, cancelled) is True
+                    if resources.critical(resources.memory_sample()):
+                        # Снимок уже сохранён. Не создаём дополнительные буферы DPAPI.
+                        LOG.info("usn checkpoint save skipped reason=critical_memory")
+                        cache.last = None
+                    else:
+                        cache.checkpointed = usn_store.save(self, root, run, result.finished, cancelled) is True
             if result.diagnostic:
                 self._remember_report(result)
             return result

@@ -5,6 +5,7 @@ from itertools import pairwise
 from math import nextafter
 from pathlib import Path, PureWindowsPath
 
+from .accounting import UNVERIFIED
 from .drops import DROP, GAP, DropWindow
 from .platform_io import INDIRECT_REASONS
 from .scanning import ancestors, comparable_folders
@@ -117,6 +118,17 @@ def volume_extras(snap, measured):
     return snap.extra_allocations
 
 
+def balance_warning(snap):
+    """Не выдаём разновременные измерения за точный баланс, в том числе в старой истории."""
+    notes = []
+    if snap.free_min is not None and snap.free_max is not None and snap.free_max - snap.free_min >= DROP:
+        notes.append(f"За время обхода свободное место изменялось на {size(snap.free_max - snap.free_min)}. "
+                     "Размеры файлов и свободное место могли относиться к разным моментам.")
+    if "files:" + UNVERIFIED in snap.holes.get(".", {}):
+        notes.append("Неподтверждённый размер системного файла исключён из баланса.")
+    return " ".join(notes)
+
+
 def volume_breakdown(snap, measured, current_capacity=None):
     """Only a whole-volume root can be compared with the volume's used bytes."""
     root = Path(snap.root)
@@ -136,7 +148,10 @@ def volume_breakdown(snap, measured, current_capacity=None):
         measured += sum(extras.values())
     elif snap.extra_allocations:
         note += " Дополнительные размеры расходятся с балансом тома и исключены."
-    share = f" ({100 * measured / used:.1f} %)" if used else ""
+    warning = balance_warning(snap)
+    if warning:
+        note += " " + warning
+    share = f" ({100 * measured / used:.1f} %)" if used and not warning else ""
     return used - measured, f"Учтено {size(measured)} из {size(used)}{share}." + note
 
 
@@ -189,10 +204,14 @@ def snapshot_notice(before, after):
             parts.append("мало замеров для оценки колебаний")
         elif snap.free_max - snap.free_min >= DROP:
             parts.append(f"размах свободного места на томе за обход {size(snap.free_max - snap.free_min)}")
+        if "files:" + UNVERIFIED in snap.holes.get(".", {}):
+            parts.append(UNVERIFIED)
         if snap.holes:
             parts.append(f"путей с пропусками — {len(snap.holes)}")
         if parts:
             notes.append(f"{label} · " + ", ".join(parts) + ".")
+    if before and after and (balance_warning(before) or balance_warning(after)):
+        notes.append("При сравнении исключены оценки файлов подкачки и гибернации.")
     if notes:
         return "Точность ограничена. " + " ".join(notes)
     return "При обходе не выявлено пропусков или резких колебаний свободного места."
